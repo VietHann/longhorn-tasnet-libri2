@@ -166,6 +166,7 @@ class Separation(sb.Brain):
     def fit_batch(self, batch):
         """Trains one batch"""
         amp = AMPConfig.from_name(self.precision)
+        use_amp = self.precision in ("fp16", "bf16")
         should_step = (self.step % self.grad_accumulation_factor) == 0
 
         # Unpacking batch list
@@ -186,7 +187,7 @@ class Separation(sb.Brain):
         ).to(self.device)
     
         with self.no_sync(not should_step):
-            if self.use_amp:
+            if use_amp:
                 with torch.autocast(
                     dtype=amp.dtype, device_type=torch.device(self.device).type,
                 ):
@@ -292,7 +293,7 @@ class Separation(sb.Brain):
 
         if should_step:
             if self._accum_has_grad and not self._accum_invalid:
-                if self.use_amp:
+                if use_amp:
                     self.scaler.unscale_(self.optimizer)
 
                 # This also checks for invalid gradients without clipping
@@ -312,7 +313,7 @@ class Separation(sb.Brain):
                     valid_grads = bool(flag.item())
 
                 if valid_grads:
-                    if self.use_amp:
+                    if use_amp:
                         self.scaler.step(self.optimizer)
                         self.scaler.update()
                     else:
@@ -322,7 +323,7 @@ class Separation(sb.Brain):
                     self.global_fit_step += 1
                 else:
                     logger.warning("Skipping optimizer step: non-finite gradient on at least one DDP rank")
-                    if self.use_amp and self.scaler.is_enabled():
+                    if use_amp and self.scaler.is_enabled():
                         # Keep the GradScaler identical on every rank, even
                         # if only one rank observed the overflow.
                         next_scale = max(1.0, self.scaler.get_scale() / 2)
@@ -356,7 +357,7 @@ class Separation(sb.Brain):
             loss = self.compute_objectives(predictions, targets, mix, lengths=mix_lens)
 
         # Manage audio file saving
-        if stage == sb.Stage.TEST and self.hparams.save_audio:
+        if stage == sb.Stage.TEST and self.hparams.save_audio and if_main_process():
             if hasattr(self.hparams, "n_audio_to_save"):
                 if self.hparams.n_audio_to_save > 0:
                     self.save_audio(snt_id[0], mixture, targets, predictions)
@@ -507,10 +508,11 @@ class Separation(sb.Brain):
                 float(self.loss_stat[key] / self.count), 2
             )
 
-        if stage == sb.Stage.TRAIN and if_main_process():
+        if stage == sb.Stage.TRAIN:
             self.train_stats = copy.deepcopy(stage_stats)
-            print(f'Epoch {str(epoch)} TRAIN:')
-            pp.pprint(stage_stats)
+            if if_main_process():
+                print(f'Epoch {str(epoch)} TRAIN:')
+                pp.pprint(stage_stats)
 
         # Perform end-of-iteration things, like annealing, logging, etc.
         if stage == sb.Stage.VALID:
@@ -544,23 +546,24 @@ class Separation(sb.Brain):
                 meta={"-si-snr": stage_stats["-si-snr"]}, min_keys=["-si-snr"],
             )
 
-            if if_main_process():
-                self.hparams.train_logger.log_stats(
-                    stats_meta={"epoch": epoch, "lr": current_lr},
-                    train_stats=self.train_stats,
-                    valid_stats=stage_stats,
-                )
+            # SpeechBrain loggers can broadcast after writing on the main rank.
+            self.hparams.train_logger.log_stats(
+                stats_meta={"epoch": epoch, "lr": current_lr},
+                train_stats=self.train_stats,
+                valid_stats=stage_stats,
+            )
 
+            if if_main_process():
                 print(f'Epoch {str(epoch)} VALID:')
                 pp.pprint(stage_stats)
 
         elif stage == sb.Stage.TEST:
-            if if_main_process():
-                self.hparams.train_logger.log_stats(
-                    stats_meta={"Epoch loaded": self.hparams.epoch_counter.current},
-                    test_stats=stage_stats,
-                )
+            self.hparams.train_logger.log_stats(
+                stats_meta={"Epoch loaded": self.hparams.epoch_counter.current},
+                test_stats=stage_stats,
+            )
 
+            if if_main_process():
                 print('TEST:')
                 pp.pprint(stage_stats)
 

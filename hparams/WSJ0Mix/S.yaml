@@ -13,9 +13,8 @@ eval_only: false
 
 # Data params
 
-# e.g. '/yourpath/wsj0-mix/2speakers'
-# end with 2speakers for wsj0-2mix or 3speakers for wsj0-3mix
-data_folder: /project/anhlt/LibriMix/Libri2Mix
+# Libri2Mix root containing wav8k/min.
+data_folder: /kaggle/working/Libri2Mix
 dataset_type: librimix
 
 # the path for wsj0/si_tr_s/ folder -- only needed if dynamic mixing is used
