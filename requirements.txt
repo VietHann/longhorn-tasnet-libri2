@@ -1,0 +1,13 @@
+# Install matching PyTorch + torchaudio for your CUDA runtime first.
+numpy
+tqdm
+librosa
+soundfile
+wandb
+speechbrain==1.0.0
+mir-eval==0.6
+hyperpyyaml
+scipy
+einops
+# Optional fused norms and convolutions: mamba-ssm, causal-conv1d.
+# The custom online_selective_scan_cuda kernel is NOT distributed here.
