@@ -20,5 +20,7 @@ jobs:
           python -m pip install einops
       - name: Compile TPU runner and scan
         run: python -m compileall -q tpu tests/test_tpu_scan.py
+      - name: Validate Kaggle LibriMix data root handling
+        run: python -m unittest discover -s tests -p test_tpu_data_paths.py -v
       - name: Check affine scan and backward against original reference
         run: python -m unittest discover -s tests -p test_tpu_scan.py -v

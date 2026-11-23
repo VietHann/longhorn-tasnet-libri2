@@ -164,8 +164,8 @@ def save_checkpoint(path, model, optimizer, scheduler, epoch, best):
 def args_parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--hparams", default="hparams/WSJ0Mix/mambatasnet_M-V3.yaml")
-    p.add_argument("--data-folder", required=True,
-                   help="LibriMix root containing wav8k/min/train-100,dev,test")
+    p.add_argument("--data-folder", default=None,
+                   help="Libri2Mix root, default from YAML (/kaggle/working/Libri2Mix); do not append wav8k/min")
     p.add_argument("--output-dir", default="results/LibriMix/TPU-v5e")
     p.add_argument("--device", default="tpu", choices=("tpu", "cpu"))
     p.add_argument("--epochs", type=int, default=None)
@@ -223,10 +223,18 @@ def main():
         if hp["num_spks"] not in (2, 3):
             raise ValueError("Expected 2 or 3 speakers")
 
-        hp["data_folder"] = args.data_folder
+        train_split = Path(hp["train_data"]).stem.split("_")[-1]
+        from tpu.data_paths import validate_librimix_root
+
+        hp["data_folder"] = str(validate_librimix_root(
+            args.data_folder or hp["data_folder"],
+            sample_rate=int(hp["sample_rate"]),
+            num_speakers=int(hp["num_spks"]),
+            train_split=train_split,
+            add_noise=bool(hp.get("librimix_addnoise", False)),
+        ))
         save_dir = Path(args.output_dir).resolve()
         manifests = save_dir / "manifests"
-        train_split = Path(hp["train_data"]).stem.split("_")[-1]
         hp["train_data"] = str(manifests / f"libri{hp['num_spks']}mix_{train_split}.csv")
         hp["valid_data"] = str(manifests / f"libri{hp['num_spks']}mix_dev.csv")
         hp["test_data"] = str(manifests / f"libri{hp['num_spks']}mix_test.csv")
@@ -248,7 +256,7 @@ def main():
             manifests.mkdir(parents=True, exist_ok=True)
             if not args.skip_prep:
                 prepare_wsjmix(
-                    args.data_folder, str(manifests), n_spks=hp["num_spks"],
+                    hp["data_folder"], str(manifests), n_spks=hp["num_spks"],
                     fs=hp["sample_rate"], train_split=train_split,
                     librimix_addnoise=hp.get("librimix_addnoise", False)
                 )

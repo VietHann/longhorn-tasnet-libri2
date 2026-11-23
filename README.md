@@ -81,7 +81,7 @@ DataLoader order and RNG state still need environment-specific validation.
 
 ```bash
 LONGHORN_SCAN_BACKEND=cuda python train_wsj0mix.py hparams/WSJ0Mix/mambatasnet_M-V3.yaml \
-  --data_folder /datasets/LibriMix/Libri2Mix
+  --data_folder /kaggle/working/Libri2Mix
 ```
 
 For distributed training with three GPUs:
@@ -89,7 +89,7 @@ For distributed training with three GPUs:
 ```bash
 LONGHORN_SCAN_BACKEND=cuda CUDA_VISIBLE_DEVICES=0,1,2 \
   torchrun --nproc_per_node=3 --master_port=29501 train_wsj0mix.py \
-  hparams/WSJ0Mix/mambatasnet_M-V3.yaml --data_folder /datasets/LibriMix/Libri2Mix
+  hparams/WSJ0Mix/mambatasnet_M-V3.yaml --data_folder /kaggle/working/Libri2Mix
 ```
 
 Hyperparameter configs are under `hparams/WSJ0Mix`; note the directory's legacy name despite containing LibriMix/LRS2 experiments. The precision field accepts `fp32`, `bf16` and `fp16`. Evaluate changing the default only after checking numerical stability.

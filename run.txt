@@ -3,10 +3,10 @@
 #   python -m scripts.verify_cuda_scan
 
 # 1. Train one GPU with an 8 kHz Libri2Mix manifest.
-LONGHORN_SCAN_BACKEND=cuda CUDA_VISIBLE_DEVICES=0 python train_wsj0mix.py hparams/WSJ0Mix/mambatasnet_M-V3.yaml --data_folder /datasets/LibriMix/Libri2Mix
+LONGHORN_SCAN_BACKEND=cuda CUDA_VISIBLE_DEVICES=0 python train_wsj0mix.py hparams/WSJ0Mix/mambatasnet_M-V3.yaml --data_folder /kaggle/working/Libri2Mix
 
 # 2. Train three GPUs (DDP).
-LONGHORN_SCAN_BACKEND=cuda CUDA_VISIBLE_DEVICES=0,1,2 torchrun --nproc_per_node=3 --master_port=29501 train_wsj0mix.py hparams/WSJ0Mix/mambatasnet_M-V3.yaml --data_folder /datasets/LibriMix/Libri2Mix
+LONGHORN_SCAN_BACKEND=cuda CUDA_VISIBLE_DEVICES=0,1,2 torchrun --nproc_per_node=3 --master_port=29501 train_wsj0mix.py hparams/WSJ0Mix/mambatasnet_M-V3.yaml --data_folder /kaggle/working/Libri2Mix
 
 # 3. Evaluate a checkpoint; replace CKPT+... with your saved directory.
 LONGHORN_SCAN_BACKEND=cuda python evaluate_checkpoint.py --hparams hparams/WSJ0Mix/mambatasnet_M-V3.yaml --ckpt_path 'results/LibriMix/Train100-M/2406/save/CKPT+...' --test_data results/LibriMix/Train100-M/2406/save/libri2mix_test.csv --output_csv test_results.csv

@@ -45,26 +45,40 @@ Never install or compile `online_selective_scan_cuda` for TPU.
 
 ## Dataset
 
-Upload the **WAV files**, not just CSV manifests. Expected layout:
+Following the repository's `kaggle-libri2mix-setup` branch, the **Libri2Mix dataset root** is
+`/kaggle/working/Libri2Mix`. This is the `data_folder` value in the YAML,
+and the **default** if `--data-folder` is omitted. The model reads source
+WAVs, not a CSV-only copy of the dataset. Expected layout:
 
 ```text
-/datasets/LibriMix/Libri2Mix/
+/kaggle/working/Libri2Mix/
   wav8k/min/
     train-100/{mix_clean,s1,s2}/*.wav
     dev/{mix_clean,s1,s2}/*.wav
     test/{mix_clean,s1,s2}/*.wav
 ```
 
+Pass `--data-folder /some/other/Libri2Mix` only when data is mounted elsewhere,
+such as on a Google Cloud TPU VM. **Do not** append `wav8k/min` to
+`--data-folder`; the data preparer adds that suffix automatically.
+
+The runner checks that all three splits contain mixture and speaker WAVs.
+Missing directories or datasets fail early with the expected full path.
+
 The runner calls the repository's original LibriMix CSV preparation once,
-on rank zero, and writes manifests into the separate TPU output directory.
-Use `--skip-prep` if those manifests already exist. For `train-360`,
+on rank zero, and writes manifests into the separate TPU output directory
+(`<output-dir>/manifests/libri2mix_{train-100,dev,test}.csv`).
+The Kaggle CUDA recipe instead writes manifests to
+`results/LibriMix/Train100-M/2406/save/`. This is intentionally kept separate
+to avoid overwriting an existing GPU experiment.
+Use `--skip-prep` if those TPU manifests already exist. For `train-360`,
 use the corresponding existing YAML whose `train_data` names that split.
 
 ## Single-device preflight (recommended)
 
 ```bash
 python -m tpu.train \
-  --data-folder /datasets/LibriMix/Libri2Mix \
+  --data-folder /kaggle/working/Libri2Mix \
   --output-dir results/tpu-v5e/preflight \
   --smoke-test --num-workers 2
 ```
@@ -77,7 +91,7 @@ finite loss, and device utilization. It is NOT a speed benchmark.
 
 ```bash
 bash scripts/run_tpu_v5e.sh \
-  --data-folder /datasets/LibriMix/Libri2Mix \
+  --data-folder /kaggle/working/Libri2Mix \
   --output-dir results/tpu-v5e/run1 \
   --num-workers 2
 ```
@@ -95,17 +109,17 @@ Optional:
 ```bash
 # Short, bounded multi-chip verification:
 bash scripts/run_tpu_v5e.sh \
-  --data-folder /datasets/LibriMix/Libri2Mix \
+  --data-folder /kaggle/working/Libri2Mix \
   --output-dir results/tpu-v5e/ddp-smoke --smoke-test
 
 # Continue a run after interruption:
 bash scripts/run_tpu_v5e.sh \
-  --data-folder /datasets/LibriMix/Libri2Mix \
+  --data-folder /kaggle/working/Libri2Mix \
   --output-dir results/tpu-v5e/run1 --resume
 
 # Only after correctness/performance comparison:
 bash scripts/run_tpu_v5e.sh \
-  --data-folder /datasets/LibriMix/Libri2Mix \
+  --data-folder /kaggle/working/Libri2Mix \
   --output-dir results/tpu-v5e/compiled --compile-scan
 ```
 
