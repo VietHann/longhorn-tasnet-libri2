@@ -330,11 +330,19 @@ def main():
                 with amp:
                     estimates = model(mix)
                     losses = pit_loss_with_lengths(targets, estimates, lengths, hp["loss"])
+                    if not torch.isfinite(losses).all().item():
+                        raise FloatingPointError("Non-finite PIT loss; stopping safely")
                     if hp["threshold_byloss"]:
-                        losses = losses[losses > hp["threshold"]]
-                    if losses.numel() == 0:
-                        raise FloatingPointError("No valid PIT losses in training batch")
-                    loss = losses.mean()
+                        # Keep fixed shapes on TPU instead of dynamic boolean
+                        # indexing, which can force graph recompilation.
+                        valid = losses > hp["threshold"]
+                        if not valid.any().item():
+                            raise FloatingPointError("No PIT loss passed threshold")
+                        loss = torch.where(
+                            valid, losses, torch.zeros_like(losses)
+                        ).sum() / valid.sum()
+                    else:
+                        loss = losses.mean()
                 if not torch.isfinite(loss).all().item():
                     raise FloatingPointError("Non-finite training loss; stopping safely")
                 loss.backward()

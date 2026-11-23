@@ -1,0 +1,24 @@
+name: TPU scan CPU validation
+
+on:
+  push:
+    branches: ["feat/torchtpu-v5e-training-20261123"]
+  workflow_dispatch:
+
+jobs:
+  scan-equivalence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install CPU test dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install einops
+      - name: Compile TPU runner and scan
+        run: python -m compileall -q tpu tests/test_tpu_scan.py
+      - name: Check affine scan and backward against original reference
+        run: python -m unittest discover -s tests -p test_tpu_scan.py -v

@@ -94,6 +94,15 @@ LONGHORN_SCAN_BACKEND=cuda CUDA_VISIBLE_DEVICES=0,1,2 \
 
 Hyperparameter configs are under `hparams/WSJ0Mix`; note the directory's legacy name despite containing LibriMix/LRS2 experiments. The precision field accepts `fp32`, `bf16` and `fp16`. Evaluate changing the default only after checking numerical stability.
 
+## Experimental TPU v5e-8 training (TorchTPU)
+
+A separate TorchTPU runner is provided **without editing the original
+architecture, Longhorn equations, CUDA backend, or model hyperparameters**.
+Read [the TPU v5e guide](docs/TPU_V5E.md) for installation, LibriMix layout,
+single-device and 8-chip commands. The TPU path is experimental: CPU
+gradient equivalence is checked, but TPU hardware execution must be
+verified by a smoke test before full training.
+
 ## Evaluating
 
 ```bash
