@@ -130,10 +130,15 @@ class MambaBlocksSequential(nn.Module):
         norm_epsilon: float = 1e-5,
         initializer_cfg=None,
         residual_in_fp32=False,
+        use_scalar_gate: bool = False,
     ):
         super().__init__()
         self.residual_in_fp32 = residual_in_fp32
         self.bidirectional = bidirectional
+        if use_scalar_gate and not bidirectional:
+            raise ValueError("LDF requires bidirectional Longhorn")
+        # Exactly one learnable scalar shared across the entire Longhorn stack.
+        self.fusion_gate_f = nn.Parameter(torch.zeros(())) if use_scalar_gate else None
 
         ssm_cls = Longhorn
 
@@ -156,6 +161,8 @@ class MambaBlocksSequential(nn.Module):
             "bias": bias
         }
         ssm_cfg["bilonghorn_type"] = "v2" if bidirectional else "none"
+        ssm_cfg["use_scalar_gate"] = use_scalar_gate
+        ssm_cfg["shared_fusion_gate_f"] = self.fusion_gate_f
 
         self.layers = nn.Sequential(
             *[

@@ -58,6 +58,7 @@ class MaskNet(nn.Module):
         fused_add_norm=False,
         rms_norm=True,
         residual_in_fp32=False,
+        use_scalar_gate=False,
     ):
         super(MaskNet, self).__init__()
 
@@ -87,6 +88,7 @@ class MaskNet(nn.Module):
             fused_add_norm=fused_add_norm,
             rms_norm=rms_norm,
             residual_in_fp32=residual_in_fp32,
+            use_scalar_gate=use_scalar_gate,
             conv_bias=True,
             bias=False,
         )

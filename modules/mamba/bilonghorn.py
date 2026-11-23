@@ -182,6 +182,8 @@ class Longhorn(nn.Module):
         if_divide_out=False,
         init_layer_scale=None,
         use_norm=True,
+        use_scalar_gate=False,
+        shared_fusion_gate_f=None,
     ):
         factory_kwargs = {"device": device, "dtype": dtype}
         super().__init__()
@@ -196,6 +198,20 @@ class Longhorn(nn.Module):
         self.bilonghorn_type = bilonghorn_type
         self.if_divide_out = if_divide_out
         self.use_norm = use_norm
+        self.use_scalar_gate = use_scalar_gate
+        if use_scalar_gate:
+            if bilonghorn_type not in ("v1", "v2"):
+                raise ValueError("LDF requires bidirectional Longhorn")
+            if not use_norm:
+                raise ValueError("LDF requires per-direction RMSNorm")
+            # All Longhorn blocks receive the same Parameter from the parent.
+            self.fusion_gate_f = (
+                shared_fusion_gate_f
+                if shared_fusion_gate_f is not None
+                else nn.Parameter(torch.zeros((), **factory_kwargs))
+            )
+        else:
+            self.register_parameter("fusion_gate_f", None)
 
         self.init_layer_scale = init_layer_scale
         if init_layer_scale is not None:
@@ -460,6 +476,14 @@ class Longhorn(nn.Module):
     #    out = out_proj(combined * SiLU(z))        ← z-gating AFTER combining
     # --------------------------------------------------------------------- #
 
+    def _combine_directions(self, y_f, y_b):
+        """LDF: one learnable global alpha, complementary backward weight."""
+        if self.use_scalar_gate:
+            g_f = torch.sigmoid(self.fusion_gate_f)
+            g_b = 1.0 - g_f
+            return g_f * y_f + g_b * y_b
+        return 0.5 * (y_f + y_b) if self.if_divide_out else y_f + y_b
+
     def forward(self, hidden_states, inference_params=None):
         """
         Args:
@@ -507,7 +531,7 @@ class Longhorn(nn.Module):
             # Mamba: out = F.linear(out_z_f + out_z_b.flip, out_proj.weight, out_proj.bias)
             #        (where out_z already includes z-gating)
             # Longhorn: combine raw outputs, THEN z-gate, THEN out_proj
-            combined = 0.5 * (y_f + y_b) if self.if_divide_out else y_f + y_b
+            combined = self._combine_directions(y_f, y_b)
             out = combined * F.silu(rearrange(z, "b d l -> b l d"))
             out = self.out_proj(out)
 
@@ -529,7 +553,7 @@ class Longhorn(nn.Module):
                 y_f = rms_norm_ref(y_f, self.norm_weight)
                 y_b = rms_norm_ref(y_b, self.norm_weight_b)
 
-            combined = 0.5 * (y_f + y_b) if self.if_divide_out else y_f + y_b
+            combined = self._combine_directions(y_f, y_b)
             out = combined * F.silu(rearrange(z, "b d l -> b l d"))
             out = self.out_proj(out)
 

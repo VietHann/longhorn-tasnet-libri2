@@ -116,6 +116,7 @@ kernel_stride: !ref <kernel_size> // 2
 
 # Mamba parameters
 bidirectional: True
+use_scalar_gate: True  # LDF: one alpha shared across all Longhorn blocks
 n_mamba: 32
 ssm_dim: 16
 mamba_expand: 2
@@ -143,6 +144,7 @@ MaskNet: !new:modules.mamba_masknet.MaskNet
     n_spk: !ref <num_spks>
     n_mamba: !ref <n_mamba>
     bidirectional: !ref <bidirectional>
+    use_scalar_gate: !ref <use_scalar_gate>
     d_model: !ref <out_channels>
     d_state: !ref <ssm_dim>
     expand: !ref <mamba_expand>
