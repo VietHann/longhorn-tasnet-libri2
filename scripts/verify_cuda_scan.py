@@ -13,18 +13,12 @@ from modules.mamba.longhorn_scan_interface import (
 )
 
 
-def main():
-    if not torch.cuda.is_available():
-        raise RuntimeError("CUDA GPU is required")
-    if online_selective_scan_cuda is None:
-        raise RuntimeError("online_selective_scan_cuda extension is not installed")
-    torch.manual_seed(2048)
-    device = "cuda"
+def verify_reference(length):
     # Use float32 because the training path forces FP32 for the scan.
     params = [
-        torch.randn(*shape, device=device, dtype=torch.float32, requires_grad=True)
-        for shape in ((2, 32, 97), (2, 16, 97), (2, 16, 97),
-                      (2, 32, 97), (32,), (32,))
+        torch.randn(*shape, device="cuda", dtype=torch.float32, requires_grad=True)
+        for shape in ((2, 32, length), (2, 16, length), (2, 16, length),
+                      (2, 32, length), (32,), (32,))
     ]
 
     def run(fn):
@@ -41,7 +35,17 @@ def main():
         try:
             torch.testing.assert_close(value, reference, rtol=1e-2, atol=5e-3)
         except AssertionError as exc:
-            raise AssertionError(f"CUDA/reference backward mismatch in {name}") from exc
+            raise AssertionError(f"CUDA/reference backward mismatch in {name} at length {length}") from exc
+
+
+def main():
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA GPU is required")
+    if online_selective_scan_cuda is None:
+        raise RuntimeError("online_selective_scan_cuda extension is not installed")
+    torch.manual_seed(2048)
+    for length in (17, 97, 2051):
+        verify_reference(length)
     print("PASS: Longhorn CUDA and reference forward/backward agree within tolerance")
 
 

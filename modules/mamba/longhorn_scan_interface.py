@@ -206,7 +206,28 @@ def selective_scan_online7_fn(u, Q, K, T, D=None, t_bias=None, z=None,
         out:        (B, D, L)
         last_state: (B, D, N) [optional]
     """
-    return SelectiveScanOnline7Fn.apply(u, Q, K, T, D, t_bias, z, return_last_state)
+    length = u.size(-1)
+    # The upstream backward kernel subtracts an unsigned thread index from
+    # the tail length when guarding gradient stores. A tail shorter than
+    # one thread block can wrap that check and write past dQ or dK.
+    padding = 0
+    if torch.is_grad_enabled() and not return_last_state:
+        if 0 < length < 32:
+            padding = 32 - length
+        elif length > 1024:
+            tail = length % 2048
+            if 0 < tail < 128:
+                padding = 128 - tail
+
+    if not padding:
+        return SelectiveScanOnline7Fn.apply(u, Q, K, T, D, t_bias, z, return_last_state)
+
+    # A right tail with zero keys leaves the recurrent state unchanged.
+    # The slice drops the synthetic outputs before the rest of the model.
+    u, Q, K, T = (F.pad(value, (0, padding)) for value in (u, Q, K, T))
+    if z is not None:
+        z = F.pad(z, (0, padding))
+    return SelectiveScanOnline7Fn.apply(u, Q, K, T, D, t_bias, z, False)[..., :length]
 
 
 # ---------------------------------------------------------------------------

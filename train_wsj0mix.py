@@ -36,6 +36,7 @@ import torch
 import torch.nn.functional as F
 import torch.distributed as dist
 from torch.optim.lr_scheduler import CosineAnnealingLR
+from torch.utils.data.distributed import DistributedSampler
 import torchaudio
 import speechbrain as sb
 import speechbrain.nnet.schedulers as schedulers
@@ -51,6 +52,7 @@ import warnings
 from utils.length_aware_loss import pit_loss_with_lengths
 from utils.reproducibility import seed_training, seed_dataloader_worker
 from utils.audio_crop import crop_aligned
+from utils.duration_sampler import DurationGroupedDistributedSampler
 
 import pprint
 pp = pprint.PrettyPrinter(indent=4)
@@ -78,6 +80,25 @@ def check_mean_max_grad(parameters):
 
 # Define training procedure
 class Separation(sb.Brain):
+
+    def _train_loader_specifics(self, dataset, loader_kwargs):
+        if (
+            self.distributed_launch
+            and getattr(self.hparams, "ddp_group_by_duration", False)
+            and isinstance(dataset, sb.dataio.dataset.DynamicItemDataset)
+            and loader_kwargs.get("batch_size") == 1
+            and loader_kwargs.get("sampler") is None
+            and loader_kwargs.get("batch_sampler") is None
+        ):
+            self.train_sampler = DurationGroupedDistributedSampler(
+                dataset,
+                seed=self.hparams.seed,
+                drop_last=loader_kwargs.get("drop_last", False),
+            )
+            if if_main_process():
+                logger.info("Grouping similarly sized utterances across DDP ranks")
+            return {**loader_kwargs, "shuffle": False, "sampler": self.train_sampler}
+        return super()._train_loader_specifics(dataset, loader_kwargs)
 
     def train_augment(self, mix, targets, mix_lens):
         # Add speech distortions
@@ -355,6 +376,10 @@ class Separation(sb.Brain):
         with torch.no_grad():
             predictions = self.compute_forward(mix, stage)
             loss = self.compute_objectives(predictions, targets, mix, lengths=mix_lens)
+            if stage == sb.Stage.VALID and getattr(self, "_sharded_validation", False):
+                finite = torch.isfinite(loss)
+                self._validation_loss_sum += torch.where(finite, loss, 0).sum(dtype=torch.float64)
+                self._validation_loss_count += finite.sum()
 
         # Manage audio file saving
         if stage == sb.Stage.TEST and self.hparams.save_audio and if_main_process():
@@ -483,6 +508,9 @@ class Separation(sb.Brain):
             '-si-snri': 0.0,
         }
         self.count = 0
+        if stage == sb.Stage.VALID and getattr(self, "_sharded_validation", False):
+            self._validation_loss_sum = torch.zeros((), dtype=torch.float64, device=self.device)
+            self._validation_loss_count = torch.zeros((), dtype=torch.int64, device=self.device)
 
     def on_stage_end(self, stage, stage_loss, epoch):
         """Gets called at the end of a epoch."""
@@ -499,6 +527,10 @@ class Separation(sb.Brain):
                 ("nan-ratio", "-si-snr", "-si-snri"), values[:3].tolist()
             ))
             self.count = int(values[3].item())
+        if stage == sb.Stage.VALID and getattr(self, "_sharded_validation", False):
+            loss_stats = torch.stack((self._validation_loss_sum, self._validation_loss_count))
+            dist.all_reduce(loss_stats, op=dist.ReduceOp.SUM)
+            stage_loss = (loss_stats[0] / loss_stats[1].clamp_min(1)).item()
         self.count = max(1, self.count)
 
         # Compute/store important stats
@@ -1034,15 +1066,30 @@ if __name__ == "__main__":
 
     # Training
     if not hparams['eval_only']:
+        # Keep a full utterance per validation batch. Only shard when every
+        # rank can execute the same number of DDP forwards without duplicates.
+        valid_loader_kwargs = {
+            **hparams["dataloader_opts"], "batch_size": 1, "drop_last": False
+        }
+        if hparams.get("ddp_shard_validation", False) and dist.is_initialized():
+            world_size = dist.get_world_size()
+            if world_size > 1 and len(valid_data) % world_size == 0:
+                valid_sampler = DistributedSampler(valid_data, shuffle=False)
+                valid_loader_kwargs.update(sampler=valid_sampler, shuffle=False)
+                separator._sharded_validation = True
+                if if_main_process():
+                    logger.info(
+                        "Sharding validation across %d ranks (%d samples each)",
+                        world_size, len(valid_sampler),
+                    )
+            elif world_size > 1 and if_main_process():
+                logger.info("Validation has uneven shards; evaluating the complete dev set on each rank")
         separator.fit(
             separator.hparams.epoch_counter,
             train_data,
             valid_data,
             train_loader_kwargs=hparams["dataloader_opts"],
-            # Avoid padded batch tails affecting a bidirectional model's
-            # full-context predictions during validation.
-            valid_loader_kwargs={**hparams["dataloader_opts"], "batch_size": 1,
-                                 "drop_last": False},
+            valid_loader_kwargs=valid_loader_kwargs,
         )
 
     # Eval (all ranks participate in separator.evaluate for DDP consistency)
