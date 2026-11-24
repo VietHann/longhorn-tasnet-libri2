@@ -45,6 +45,7 @@ sample_rate: 8000
 
 # Training parameters
 N_epochs: 330
+ckpt_interval_steps: 500
 batch_size: 1
 ddp_group_by_duration: true
 ddp_shard_validation: true

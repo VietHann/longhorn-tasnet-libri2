@@ -59,6 +59,18 @@ class LibriMixPreparationTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 prepare_librimix(str(root), str(root / "out"))
 
+    def test_short_source_fails_before_writing_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            split = root / "wav8k" / "min" / "train-100"
+            for part, frames in (("mix_clean", 160), ("s1", 100), ("s2", 160)):
+                (split / part).mkdir(parents=True)
+                make_wav(split / part / "a.wav", frames=frames)
+            out = root / "csv"
+            with self.assertRaisesRegex(ValueError, r"frame mismatch in train-100/a\.wav"):
+                prepare_librimix(str(root), str(out))
+            self.assertFalse((out / "libri2mix_train-100.csv").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

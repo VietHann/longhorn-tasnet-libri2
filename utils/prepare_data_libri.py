@@ -43,23 +43,31 @@ def prepare_wsjmix(datapath, savepath, n_spks=2, skip_prep=False,
         columns = ["ID", "duration", "mix_wav", "mix_wav_format", "mix_wav_opts"]
         for i in range(1, n_spks + 1):
             columns.extend([f"s{i}_wav", f"s{i}_wav_format", f"s{i}_wav_opts"])
-        with manifest.open("w", newline="", encoding="utf-8") as fp:
-            writer = csv.DictWriter(fp, fieldnames=columns)
-            writer.writeheader()
-            for idx, filename in enumerate(files):
-                metadata = sf.info(str(mix_dir / filename))
+        rows = []
+        for idx, filename in enumerate(files):
+            mixture = mix_dir / filename
+            sources = [source_dir / filename for source_dir in source_dirs]
+            lengths = {}
+            for path in (mixture, *sources):
+                metadata = sf.info(str(path))
                 if metadata.samplerate != fs or metadata.channels != 1:
                     raise ValueError(
-                        f"Invalid sample rate or channels in {mix_dir / filename}: "
+                        f"Invalid sample rate or channels in {path}: "
                         f"{metadata.samplerate} Hz, {metadata.channels} channels"
                     )
                 if metadata.frames <= 0:
-                    raise ValueError(f"Empty WAV: {mix_dir / filename}")
-                row = {"ID": idx, "duration": metadata.duration,
-                       "mix_wav": str(mix_dir / filename),
-                       "mix_wav_format": "wav", "mix_wav_opts": None}
-                for i, source_dir in enumerate(source_dirs, 1):
-                    row[f"s{i}_wav"] = str(source_dir / filename)
-                    row[f"s{i}_wav_format"] = "wav"
-                    row[f"s{i}_wav_opts"] = None
-                writer.writerow(row)
+                    raise ValueError(f"Empty WAV: {path}")
+                lengths[path.parent.name] = metadata.frames
+            if len(set(lengths.values())) != 1:
+                raise ValueError(f"Mixture/source frame mismatch in {split}/{filename}: {lengths}")
+            row = {"ID": idx, "duration": lengths[mix_name] / fs,
+                   "mix_wav": str(mixture), "mix_wav_format": "wav", "mix_wav_opts": None}
+            for i, source in enumerate(sources, 1):
+                row[f"s{i}_wav"] = str(source)
+                row[f"s{i}_wav_format"] = "wav"
+                row[f"s{i}_wav_opts"] = None
+            rows.append(row)
+        with manifest.open("w", newline="", encoding="utf-8") as fp:
+            writer = csv.DictWriter(fp, fieldnames=columns)
+            writer.writeheader()
+            writer.writerows(rows)
