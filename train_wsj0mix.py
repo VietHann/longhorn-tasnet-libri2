@@ -52,6 +52,7 @@ import warnings
 from utils.length_aware_loss import pit_loss_with_lengths
 from utils.reproducibility import seed_training, seed_dataloader_worker
 from utils.audio_crop import crop_aligned
+from utils.alpha_history import save_alpha_history
 from utils.duration_sampler import DurationGroupedDistributedSampler
 
 import pprint
@@ -577,6 +578,11 @@ class Separation(sb.Brain):
             self.checkpointer.save_and_keep_only(
                 meta={"-si-snr": stage_stats["-si-snr"]}, min_keys=["-si-snr"],
             )
+
+            if if_main_process():
+                save_alpha_history(
+                    self.modules.masknet, self.hparams.output_folder, epoch - 1
+                )
 
             # SpeechBrain loggers can broadcast after writing on the main rank.
             self.hparams.train_logger.log_stats(
