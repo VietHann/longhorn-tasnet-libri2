@@ -26,6 +26,7 @@ from modules.mamba_blocks import MambaBlocksSequential
 from tpu.scan import install_scan_backend
 from train_wsj0mix import dataio_prep
 from utils.audio_crop import crop_aligned
+from utils.alpha_history import save_alpha_history
 from utils.length_aware_loss import pit_loss_with_lengths
 from utils.lr_schedule import make_warmup_cosine_scheduler
 from utils.prepare_data_libri import prepare_wsjmix
@@ -383,6 +384,7 @@ def main():
                 print(f"epoch={epoch} train_loss={tr:.5f} valid_loss={va:.5f} "
                       f"seconds={elapsed:.1f}", flush=True)
                 save_checkpoint(last_path, model, optimizer, scheduler, epoch, min(best, va))
+                save_alpha_history(model, save_dir, epoch - 1)
                 if va < best:
                     save_checkpoint(save_dir / "best.pt", model, optimizer,
                                     scheduler, epoch, va)
