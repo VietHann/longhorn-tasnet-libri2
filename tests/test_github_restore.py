@@ -11,7 +11,7 @@ import torch
 def test_restore_validates_and_installs_latest_checkpoint(tmp_path):
     checkpoint = {
         "format_version": 1,
-        "run_id": "lrs2-s-ldf-16k-seed1306",
+        "run_id": "ldf-a100-fp32-seed1306-v1",
         "model": {},
         "optimizer": {},
         "epoch": 4,
@@ -30,7 +30,7 @@ def test_restore_validates_and_installs_latest_checkpoint(tmp_path):
     mock_gh.write_text(
         "#!/bin/bash\n"
         "if [[ $1 == release && $2 == list ]]; then "
-        "echo '[{\"tagName\":\"colab-ldf-backup-test\",\"publishedAt\":\"2026-12-01\"}]'; exit 0; fi\n"
+        "echo '[{\"tagName\":\"ldf-a100-fp32-seed1306-v1-test\",\"publishedAt\":\"2026-12-01\"}]'; exit 0; fi\n"
         "if [[ $1 == release && $2 == download ]]; then "
         "while [[ $# -gt 0 ]]; do if [[ $1 == --dir ]]; then shift; out=$1; fi; shift; done; "
         "cp \"$MOCK_BUNDLE\" \"$out/training-artifacts.zip\"; exit 0; fi\n"

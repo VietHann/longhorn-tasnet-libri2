@@ -32,11 +32,11 @@ def main():
         raise SystemExit("usage: restore_github_checkpoint.py CHECKPOINT_DIR")
     output = Path(sys.argv[1]).resolve()
     output.mkdir(parents=True, exist_ok=True)
-    repo = "VietHann/longhorn-tasnet-libri2"
+    repo = "VietHann/longhorn-tasnet-lrs2-model"
     releases = json.loads(run(["gh", "release", "list", "--repo", repo, "--limit", "1000",
                                "--json", "tagName,publishedAt"]).stdout)
     backups = sorted((item for item in releases
-                      if item["tagName"].startswith("colab-ldf-backup-")),
+                      if item["tagName"].startswith("ldf-a100-fp32-seed1306-v1-")),
                      key=lambda item: item.get("publishedAt") or "", reverse=True)
     if not backups:
         print("No Colab checkpoint releases found")
@@ -73,14 +73,14 @@ def main():
                     checkpoint = torch.load(candidate, map_location="cpu",
                                              weights_only=False, mmap=True)
                     required = {"format_version", "model", "optimizer", "epoch", "global_step", "rng"}
-                    if checkpoint.get("format_version") != 1 or checkpoint.get("run_id") != "lrs2-s-ldf-16k-seed1306" or not required.issubset(checkpoint):
+                    if checkpoint.get("format_version") != 1 or checkpoint.get("run_id") != "ldf-a100-fp32-seed1306-v1" or not required.issubset(checkpoint):
                         raise ValueError("unsupported or incomplete full-state checkpoint")
                     for name in hashes:
                         if name == "SHA256SUMS.json":
                             continue
                         if Path(name).name != name or name.startswith("."):
                             raise ValueError(f"unsafe asset name: {name}")
-                        target = (output.parent if name in ("alpha_history.txt", "train_log.txt") else output) / name
+                        target = (output.parent if name in ("alpha_history.txt", "alpha_history.csv", "train_log.txt") else output) / name
                         temporary = target.with_suffix(target.suffix + ".restore.tmp")
                         with archive.open(name) as member, open(temporary, "wb") as stream:
                             shutil.copyfileobj(member, stream, length=8 * 1024 * 1024)

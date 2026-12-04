@@ -58,7 +58,7 @@ from utils.validation_metrics import positive_si_snr_from_loss, improves_best_si
 from utils.length_aware_loss import pit_loss_with_lengths
 from utils.reproducibility import seed_training, seed_dataloader_worker
 from utils.audio_crop import crop_aligned
-from utils.alpha_history import save_alpha_history
+from utils.alpha_history import save_alpha_history, current_alpha
 from utils.duration_sampler import DurationGroupedDistributedSampler
 
 import pprint
@@ -122,7 +122,7 @@ class Separation(sb.Brain):
         scheduler = getattr(self.hparams, "lr_scheduler", None)
         payload = {
             "format_version": 1,
-            "run_id": "lrs2-s-ldf-16k-seed1306",
+            "run_id": "ldf-a100-fp32-seed1306-v1",
             "model": model,
             "optimizer": self.optimizer.state_dict(),
             "scheduler": scheduler.state_dict() if hasattr(scheduler, "state_dict") else None,
@@ -133,6 +133,7 @@ class Separation(sb.Brain):
             "rng": rng_state(),
             "resume_granularity": "epoch_boundary; mid_epoch_snapshot_replays_current_epoch",
             "precision": self.precision,
+            "config_sha256": __import__("hashlib").sha256(open("hparams/WSJ0Mix/lrs2-S-a100-ldf.yaml", "rb").read()).hexdigest(),
         }
         atomic_torch_save(payload, os.path.join(root, "final_checkpoint.pt" if final else "latest_checkpoint.pt"))
         if best:
@@ -149,8 +150,10 @@ class Separation(sb.Brain):
         if not os.path.isfile(path):
             return
         state = load_checkpoint(path, map_location="cpu")
-        if state.get("run_id") != "lrs2-s-ldf-16k-seed1306" or state.get("precision") != self.precision:
+        if state.get("run_id") != "ldf-a100-fp32-seed1306-v1" or state.get("precision") != self.precision:
             raise ValueError("Checkpoint run ID or precision mismatch")
+        if state.get("config_sha256") != __import__("hashlib").sha256(open("hparams/WSJ0Mix/lrs2-S-a100-ldf.yaml", "rb").read()).hexdigest():
+            raise ValueError("Checkpoint config mismatch")
         for name, module in self.modules.items():
             module.load_state_dict(state["model"][name])
         self.optimizer.load_state_dict(state["optimizer"])
@@ -679,7 +682,8 @@ class Separation(sb.Brain):
 
             if if_main_process():
                 save_alpha_history(
-                    self.modules.masknet, self.hparams.output_folder, epoch - 1
+                    self.modules.masknet, self.hparams.output_folder, epoch - 1,
+                    global_step=self.global_fit_step
                 )
 
             if getattr(self.hparams, "colab_checkpoint_dir", None) and if_main_process():
@@ -702,7 +706,7 @@ class Separation(sb.Brain):
                     os.makedirs(os.path.dirname(best_path), exist_ok=True)
                     temp_metric = best_path + ".tmp"
                     with open(temp_metric, "w", encoding="utf-8") as stream:
-                        json.dump({"valid_si_snr": current, "epoch": int(epoch)}, stream)
+                        json.dump({"valid_si_snr": current, "epoch": int(epoch), "alpha": current_alpha(self.modules.masknet)}, stream)
                         stream.flush()
                         os.fsync(stream.fileno())
                     self.save_full_state(best=True, epoch_complete=True)
@@ -1033,6 +1037,15 @@ if __name__ == "__main__":
     hparams_file, run_opts, overrides = sb.parse_arguments(sys.argv[1:])
     with open(hparams_file) as fin:
         hparams = load_hyperpyyaml(fin, overrides)
+
+    if hparams.get('strict_fp32', False):
+        if hparams.get('precision') != 'fp32' or hparams.get('grad_accumulation_factor') != 2:
+            raise ValueError('Expected strict FP32 and gradient accumulation 2')
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        torch.set_float32_matmul_precision('highest')
+        run_opts['precision'] = 'fp32'
+        run_opts['grad_accumulation_factor'] = 2
 
     # Backward-compatible precision normalization for old configs
     # where precision was stored as boolean.

@@ -6,7 +6,6 @@ DATA_ROOT="${DATA_ROOT:-/content/LRS2-2mix_audio}"
 DRIVE="/content/drive/MyDrive"
 ARCHIVE="${DATASET_ARCHIVE:-$DRIVE/LRS2-2mix_audio.tar}"
 if [[ ! -f "$ARCHIVE" && -z "${DATASET_ARCHIVE:-}" ]]; then ARCHIVE="$DRIVE/Datasets/LRS2-2mix_audio.tar"; fi
-export GITHUB_REPOSITORY=VietHann/longhorn-tasnet-libri2
 
 if [[ ! -d "$DRIVE" ]] || ! mountpoint -q /content/drive; then
     echo "Mount Google Drive before training." >&2
@@ -44,7 +43,7 @@ if ! valid_root "$DATA_ROOT"; then
     DATA_ROOT="${matches[0]}"
 fi
 
-PYTHON="${VENV_DIR:-$PWD/.venv}/bin/python"
+PYTHON="${VENV_DIR:-/content/.venv-longhorn}/bin/python"
 if [[ ! -x "$PYTHON" ]]; then
     echo "Environment missing; run ./setup_colab.sh first" >&2
     exit 1
@@ -63,25 +62,22 @@ export CUDA_HOME="${CUDA_HOME:-/content/cuda-12.4}"
 export PATH="$CUDA_HOME/bin:$PATH"
 export LONGHORN_SCAN_BACKEND=cuda
 "$PYTHON" -m scripts.verify_cuda_scan
-CHECKPOINT_DIR="/content/drive/MyDrive/Longhorn-TasNet-LDF/results/LRS/LRS2-S-LDF-16k/1306/colab-checkpoints"
-if [[ -f "$CHECKPOINT_DIR/latest_checkpoint.pt" ]]; then
-    if ! "$PYTHON" -c 'import sys; from utils.training_checkpoint import load_checkpoint; s=load_checkpoint(sys.argv[1]); assert s.get("run_id")=="lrs2-s-ldf-16k-seed1306" and all(k in s for k in ("model","optimizer","epoch","global_step","rng"))' "$CHECKPOINT_DIR/latest_checkpoint.pt"; then
-        echo "Drive latest checkpoint is invalid; attempting GitHub Release restore" >&2
-        if gh auth status >/dev/null 2>&1; then
-            "$PYTHON" scripts/restore_github_checkpoint.py "$CHECKPOINT_DIR"
-        else
-            echo "No GitHub auth available to recover invalid Drive checkpoint" >&2
-            exit 1
-        fi
+CHECKPOINT_DIR="/content/drive/MyDrive/Longhorn-LRS2/ldf/runs/ldf-a100-fp32-seed1306-v1/colab-checkpoints"
+export GITHUB_REPOSITORY=VietHann/longhorn-tasnet-lrs2-model
+command -v gh >/dev/null && gh auth status || { echo "GitHub authentication required" >&2; exit 1; }
+if [[ "${NEW_RUN:-0}" == 1 ]]; then
+    if [[ -d "$(dirname "$CHECKPOINT_DIR")" ]]; then
+        echo "Run output already exists; use resume, not NEW_RUN" >&2; exit 1
     fi
-elif command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then
-    "$PYTHON" scripts/restore_github_checkpoint.py "$CHECKPOINT_DIR" || status=$?
-    if [[ ${status:-0} -eq 2 ]]; then
-        if [[ "${NEW_RUN:-0}" != 1 ]]; then echo "No checkpoint; set NEW_RUN=1 only for an intentional new run" >&2; exit 2; fi
-    elif [[ ${status:-0} -ne 0 ]]; then
-        exit "${status}"
+    tags="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq '.[].tagName')"
+    if grep -q '^ldf-a100-fp32-seed1306-v1-' <<< "$tags"; then
+        echo "Existing GitHub run; use resume" >&2; exit 1
     fi
-else
-    if [[ "${NEW_RUN:-0}" != 1 ]]; then echo "No checkpoint and no GitHub auth; refusing to restart" >&2; exit 2; fi
+elif [[ ! -f "$CHECKPOINT_DIR/latest_checkpoint.pt" ]]; then
+    "$PYTHON" scripts/restore_github_checkpoint.py "$CHECKPOINT_DIR"
 fi
-exec "$PYTHON" -u train_wsj0mix.py hparams/WSJ0Mix/lrs2-S-colab-ldf.yaml --device cuda:0 --data_folder "$DATA_ROOT" "$@"
+if [[ "${NEW_RUN:-0}" != 1 ]]; then
+    "$PYTHON" -c 'import hashlib,sys; from utils.training_checkpoint import load_checkpoint; s=load_checkpoint(sys.argv[1]); assert s["run_id"]=="ldf-a100-fp32-seed1306-v1" and s["precision"]=="fp32" and s["config_sha256"]==hashlib.sha256(open("hparams/WSJ0Mix/lrs2-S-a100-ldf.yaml","rb").read()).hexdigest()' "$CHECKPOINT_DIR/latest_checkpoint.pt"
+fi
+if [[ $# -ne 0 ]]; then echo "A100 comparison configuration is fixed; no launcher overrides" >&2; exit 1; fi
+exec "$PYTHON" -u train_wsj0mix.py hparams/WSJ0Mix/lrs2-S-a100-ldf.yaml --device cuda:0 --data_folder "$DATA_ROOT"

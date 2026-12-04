@@ -44,7 +44,7 @@ def main():
     except BlockingIOError:
         print("Backup worker already active; coalescing this request")
         return 0
-    repo = "VietHann/longhorn-tasnet-libri2"
+    repo = "VietHann/longhorn-tasnet-lrs2-model"
     keep = max(1, int(os.environ.get("GITHUB_BACKUP_RELEASES_TO_KEEP", "10")))
     state_path = artifact_dir / ".github_backup_state.json"
     names = ("latest_checkpoint.pt", "best_checkpoint.pt", "best_model.pt",
@@ -53,7 +53,8 @@ def main():
     adjacent = {
         "train_log.txt": artifact_dir.parent / "train_log.txt",
         "alpha_history.txt": artifact_dir.parent / "alpha_history.txt",
-        "lrs2-S-colab-ldf.yaml": Path(__file__).resolve().parents[1] / "hparams/WSJ0Mix/lrs2-S-colab-ldf.yaml",
+        "alpha_history.csv": artifact_dir.parent / "alpha_history.csv",
+        "lrs2-S-a100-ldf.yaml": Path(__file__).resolve().parents[1] / "hparams/WSJ0Mix/lrs2-S-a100-ldf.yaml",
     }
     files.update({name: path for name, path in adjacent.items() if path.is_file()})
     if not files:
@@ -101,7 +102,7 @@ def main():
             return 0
         # Recover idempotently after a worker crash that happened after upload
         # but before updating the Drive-side state file.
-        tag = f"colab-ldf-backup-{bundle_hash[:20]}"
+        tag = f"ldf-a100-fp32-seed1306-v1-{bundle_hash[:20]}"
         existing = run(["gh", "release", "view", tag, "--repo", repo,
                         "--json", "assets"], check=False)
         if existing.returncode == 0:
@@ -110,7 +111,7 @@ def main():
                 raise RuntimeError("Existing matching release has missing/mismatched asset")
         else:
             run(["gh", "release", "create", tag, str(bundle),
-                 "--repo", repo, "--target", "colab-lrs2-s-ldf", "--title", f"Colab LDF training backup {tag}",
+                 "--repo", repo, "--target", "main", "--title", f"Colab LDF training backup {tag}",
                  "--notes", f"SHA-256: {bundle_hash}\nIncludes SHA256SUMS.json."])
             view = run(["gh", "release", "view", tag, "--repo", repo,
                         "--json", "assets"]).stdout
@@ -126,7 +127,7 @@ def main():
     releases = json.loads(run(["gh", "release", "list", "--repo", repo, "--limit", "1000",
                                "--json", "tagName,publishedAt"]).stdout)
     backup_releases = sorted(
-        (item for item in releases if item["tagName"].startswith("colab-ldf-backup-")),
+        (item for item in releases if item["tagName"].startswith("ldf-a100-fp32-seed1306-v1-")),
         key=lambda item: item.get("publishedAt") or "", reverse=True,
     )
     for item in backup_releases[keep:]:
