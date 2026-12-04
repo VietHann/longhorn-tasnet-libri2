@@ -48,14 +48,14 @@ if [[ ! -x "$PYTHON" ]]; then
     echo "Environment missing; run ./setup_colab.sh first" >&2
     exit 1
 fi
-if ! "$PYTHON" scripts/audit_lrs2_dataset.py "$DATA_ROOT" --sample-rate 16000; then
+if ! "$PYTHON" scripts/audit_lrs2_dataset.py "$DATA_ROOT" --sample-rate 16000 --fingerprint-out "$DATA_ROOT/.dataset_fingerprint.json"; then
     if [[ ! -f "$ARCHIVE" ]]; then
         echo "Dataset is incomplete and archive is unavailable: $DATA_ROOT" >&2
         exit 1
     fi
     echo "Dataset audit failed; extracting archive to repair missing/corrupt files" >&2
     tar -xf "$ARCHIVE" -C /content/
-    "$PYTHON" scripts/audit_lrs2_dataset.py "$DATA_ROOT" --sample-rate 16000
+    "$PYTHON" scripts/audit_lrs2_dataset.py "$DATA_ROOT" --sample-rate 16000 --fingerprint-out "$DATA_ROOT/.dataset_fingerprint.json"
 fi
 
 export CUDA_HOME="${CUDA_HOME:-/content/cuda-12.4}"
@@ -73,8 +73,8 @@ if [[ "${NEW_RUN:-0}" == 1 ]]; then
     if grep -q '^ldf-a100-fp32-seed1306-v1-' <<< "$tags"; then
         echo "Existing GitHub run; use resume" >&2; exit 1
     fi
-elif [[ ! -f "$CHECKPOINT_DIR/latest_checkpoint.pt" ]]; then
-    "$PYTHON" scripts/restore_github_checkpoint.py "$CHECKPOINT_DIR"
+else
+    "$PYTHON" scripts/restore_github_checkpoint.py "$CHECKPOINT_DIR" --compare-local
 fi
 if [[ "${NEW_RUN:-0}" != 1 ]]; then
     "$PYTHON" -c 'import hashlib,sys; from utils.training_checkpoint import load_checkpoint; s=load_checkpoint(sys.argv[1]); assert s["run_id"]=="ldf-a100-fp32-seed1306-v1" and s["precision"]=="fp32" and s["config_sha256"]==hashlib.sha256(open("hparams/WSJ0Mix/lrs2-S-a100-ldf.yaml","rb").read()).hexdigest()' "$CHECKPOINT_DIR/latest_checkpoint.pt"

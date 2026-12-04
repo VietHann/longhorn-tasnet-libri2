@@ -50,3 +50,14 @@ def test_restore_validates_and_installs_latest_checkpoint(tmp_path):
     actual = torch.load(restore_dir / "latest_checkpoint.pt", weights_only=False)
     assert actual["epoch"] == 4
     assert actual["global_step"] == 12
+
+    # When local checkpoint is newer (step 20 > remote step 12), --compare-local must keep local.
+    newer_local = dict(checkpoint, global_step=20)
+    torch.save(newer_local, restore_dir / "latest_checkpoint.pt")
+    subprocess.run(
+        [sys.executable, "scripts/restore_github_checkpoint.py", str(restore_dir), "--compare-local"],
+        check=True,
+        env=env,
+    )
+    kept = torch.load(restore_dir / "latest_checkpoint.pt", weights_only=False)
+    assert kept["global_step"] == 20
