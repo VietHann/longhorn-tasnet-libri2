@@ -8,12 +8,21 @@ from setuptools import setup
 from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 
 
+def _default_arch():
+    import torch
+    if torch.cuda.is_available():
+        major, minor = torch.cuda.get_device_capability(0)
+        return f"{major}{minor}"
+    return "80"
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: build_longhorn_scan.py LONGHORN_CUDA_SOURCE")
     source = Path(sys.argv[1]).resolve()
     scan = source / "csrc" / "selective_scan"
-    arch_list = os.environ.get("LONGHORN_CUDA_ARCHS", "75").split(";")
+    arch_env = os.environ.get("LONGHORN_CUDA_ARCHS")
+    arch_list = (arch_env if arch_env and arch_env.strip() else _default_arch()).split(";")
     gencode = [arg for arch in arch_list if arch.strip()
                for arg in ("-gencode", f"arch=compute_{arch.strip()},code=sm_{arch.strip()}")]
     os.chdir(Path(__file__).resolve().parents[1])
