@@ -58,8 +58,22 @@ from utils.validation_metrics import positive_si_snr_from_loss, improves_best_si
 from utils.length_aware_loss import pit_loss_with_lengths
 from utils.reproducibility import seed_training, seed_dataloader_worker
 from utils.audio_crop import crop_aligned
-from utils.alpha_history import save_alpha_history, current_alpha
+from utils.alpha_history import (
+    current_alpha,
+    record_checkpoint_alpha,
+    record_initial_alpha,
+    save_alpha_history,
+)
 from utils.duration_sampler import DurationGroupedDistributedSampler
+from utils.run_metadata import (
+    append_metrics_row,
+    compute_dataset_fingerprint,
+    copy_training_config,
+    git_head_sha,
+    utc_now_iso,
+    write_environment_snapshot,
+    write_run_manifest,
+)
 
 import pprint
 pp = pprint.PrettyPrinter(indent=4)
@@ -111,6 +125,55 @@ class Separation(sb.Brain):
         except OSError as exc:
             logger.warning("Could not launch GitHub backup worker: %s", exc)
 
+    def _artifact_dirs(self):
+        dirs = [getattr(self.hparams, "output_folder", None)]
+        ckpt_dir = getattr(self.hparams, "colab_checkpoint_dir", None)
+        if ckpt_dir and ckpt_dir not in dirs:
+            dirs.append(ckpt_dir)
+        return [d for d in dirs if d]
+
+    def _update_manifest(self, status="running", **extra):
+        if not if_main_process():
+            return
+        now_mono = time.monotonic()
+        elapsed = float(getattr(self, "_base_elapsed_s", 0.0)) + max(
+            0.0, now_mono - float(getattr(self, "_session_start_mono", now_mono))
+        )
+        best_metric = getattr(self, "_best_metric_state", {})
+        gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
+        peak_vram = (
+            round(torch.cuda.max_memory_allocated() / 1024**3, 3)
+            if torch.cuda.is_available()
+            else 0.0
+        )
+        alpha_val = current_alpha(self.modules.masknet)
+        manifest = {
+            "run_id": getattr(self.hparams, "experiment_run_id", "ldf-a100-fp32-seed1306-v1"),
+            "model_variant": "ldf",
+            "repo": "VietHann/longhorn-tasnet-libri2",
+            "branch": "colab-a100-lrs2-s-ldf",
+            "source_commit": getattr(self, "_source_commit", "unknown"),
+            "config_sha256": getattr(self, "_config_sha256", ""),
+            "dataset_fingerprint": getattr(self, "_dataset_fingerprint", "unknown"),
+            "precision": self.precision,
+            "tf32_disabled": not bool(torch.backends.cuda.matmul.allow_tf32),
+            "gpu_name": gpu_name,
+            "peak_vram_gib": peak_vram,
+            "current_epoch": int(self.hparams.epoch_counter.current),
+            "total_epochs": int(self.hparams.N_epochs),
+            "global_step": int(getattr(self, "global_fit_step", 0)),
+            "best_epoch": best_metric.get("epoch"),
+            "best_valid_si_snr": best_metric.get("valid_si_snr"),
+            "best_alpha": best_metric.get("alpha"),
+            "alpha": round(alpha_val, 8) if alpha_val is not None else None,
+            "status": status,
+            "heartbeat_at": utc_now_iso(),
+            "started_at": getattr(self, "_started_at", utc_now_iso()),
+            "elapsed_s": round(elapsed, 2),
+        }
+        manifest.update(extra)
+        write_run_manifest(self._artifact_dirs(), manifest)
+
     def save_full_state(self, *, best=False, final=False, epoch_complete=False):
         """Persist a full training snapshot atomically on the main rank."""
         if not if_main_process():
@@ -118,6 +181,10 @@ class Separation(sb.Brain):
         root = getattr(self.hparams, "colab_checkpoint_dir", None)
         if not root:
             return
+        now_mono = time.monotonic()
+        elapsed = float(getattr(self, "_base_elapsed_s", 0.0)) + max(
+            0.0, now_mono - float(getattr(self, "_session_start_mono", now_mono))
+        )
         model = {name: module.state_dict() for name, module in self.modules.items()}
         scheduler = getattr(self.hparams, "lr_scheduler", None)
         payload = {
@@ -131,8 +198,14 @@ class Separation(sb.Brain):
             "epoch_complete": bool(epoch_complete),
             "global_step": int(getattr(self, "global_fit_step", 0)),
             "rng": rng_state(),
+            "best_metric": getattr(self, "_best_metric_state", None),
+            "alpha": current_alpha(self.modules.masknet),
             "resume_granularity": "epoch_boundary; mid_epoch_snapshot_replays_current_epoch",
             "precision": self.precision,
+            "source_commit": getattr(self, "_source_commit", "unknown"),
+            "dataset_fingerprint": getattr(self, "_dataset_fingerprint", "unknown"),
+            "started_at": getattr(self, "_started_at", utc_now_iso()),
+            "elapsed_s": elapsed,
             "config_sha256": __import__("hashlib").sha256(open("hparams/WSJ0Mix/lrs2-S-a100-ldf.yaml", "rb").read()).hexdigest(),
         }
         atomic_torch_save(payload, os.path.join(root, "final_checkpoint.pt" if final else "latest_checkpoint.pt"))
@@ -163,6 +236,11 @@ class Separation(sb.Brain):
         if (self.precision in ("fp16", "bf16")) and state.get("grad_scaler") is not None:
             self.scaler.load_state_dict(state["grad_scaler"])
         self.global_fit_step = int(state.get("global_step", 0))
+        self._base_elapsed_s = float(state.get("elapsed_s", 0.0))
+        if state.get("started_at"):
+            self._started_at = state["started_at"]
+        if isinstance(state.get("best_metric"), dict):
+            self._best_metric_state = state["best_metric"]
         self.hparams.epoch_counter.current = resume_epoch_counter(
             state.get("epoch", 0), bool(state.get("epoch_complete", False))
         )
@@ -448,6 +526,13 @@ class Separation(sb.Brain):
         now = time.monotonic()
         if getattr(self.hparams, "colab_checkpoint_dir", None) and should_step and if_main_process() and (now - getattr(self, "_last_full_checkpoint", 0) >= interval
                                   or getattr(self, "_checkpoint_signal", False)):
+            record_checkpoint_alpha(
+                self.modules.masknet,
+                self.hparams.output_folder,
+                int(self.hparams.epoch_counter.current),
+                int(getattr(self, "global_fit_step", 0)),
+            )
+            self._update_manifest(status="running")
             self.save_full_state()
             self._last_full_checkpoint = now
             self.request_github_backup()
@@ -536,7 +621,39 @@ class Separation(sb.Brain):
             self.checkpointer.recover_if_possible()
 
         self._restore_full_state()
+        self._last_full_checkpoint = time.monotonic()
+        self._last_github_backup_request = time.monotonic()
+        self._session_start_mono = time.monotonic()
+        if not hasattr(self, "_started_at"):
+            self._started_at = utc_now_iso()
+        if not hasattr(self, "_base_elapsed_s"):
+            self._base_elapsed_s = 0.0
+        if not hasattr(self, "_best_metric_state"):
+            self._best_metric_state = {}
+        if if_main_process():
+            repo_root = os.path.dirname(os.path.abspath(__file__))
+            self._source_commit = git_head_sha(repo_root)
+            self._dataset_fingerprint = compute_dataset_fingerprint(
+                self.hparams.data_folder, int(self.hparams.sample_rate)
+            )
+            cfg_path = getattr(self.hparams, "_hparams_file_path", "hparams/WSJ0Mix/lrs2-S-a100-ldf.yaml")
+            if os.path.isfile(cfg_path):
+                self._config_sha256 = copy_training_config(cfg_path, self._artifact_dirs())
+            write_environment_snapshot(self._artifact_dirs(), repo_root)
+            best_path = os.path.join(
+                getattr(self.hparams, "colab_checkpoint_dir", self.hparams.save_folder),
+                "best_metric.json",
+            )
+            if os.path.isfile(best_path):
+                try:
+                    with open(best_path, encoding="utf-8") as stream:
+                        self._best_metric_state = json.load(stream)
+                except (OSError, ValueError, json.JSONDecodeError):
+                    pass
+            record_initial_alpha(self.modules.masknet, self.hparams.output_folder)
+
         self.global_fit_step = self._infer_optimizer_step()
+        self._update_manifest(status="running")
         if self._using_step_scheduler:
             scheduler = self.hparams.lr_scheduler
             if scheduler.last_epoch != self.global_fit_step:
@@ -604,6 +721,8 @@ class Separation(sb.Brain):
         return optimizer_steps
 
     def on_stage_start(self, stage, epoch=None):
+        if stage == sb.Stage.TRAIN:
+            self._train_stage_start_mono = time.monotonic()
         self.loss_stat = {
             'nan-ratio': 0.0,
             '-si-snr': 0.0,
@@ -636,6 +755,12 @@ class Separation(sb.Brain):
         self.count = max(1, self.count)
 
         # Compute/store important stats
+        raw_stats = {
+            "loss": float(stage_loss),
+            "nan-ratio": float(self.loss_stat["nan-ratio"] / self.count),
+            "-si-snr": float(self.loss_stat["-si-snr"] / self.count),
+            "-si-snri": float(self.loss_stat["-si-snri"] / self.count),
+        }
         stage_stats = {"loss": round(stage_loss, 2)}
         for key in self.loss_stat.keys():
             stage_stats[key] = round(
@@ -643,6 +768,11 @@ class Separation(sb.Brain):
             )
 
         if stage == sb.Stage.TRAIN:
+            self.train_raw_stats = copy.deepcopy(raw_stats)
+            self.train_epoch_time_s = round(
+                max(0.0, time.monotonic() - getattr(self, "_train_stage_start_mono", time.monotonic())),
+                2,
+            )
             self.train_stats = copy.deepcopy(stage_stats)
             if if_main_process():
                 print(f'Epoch {str(epoch)} TRAIN:')
@@ -701,17 +831,66 @@ class Separation(sb.Brain):
                         pass
                 # The recipe statistic is the negative SI-SNR loss; persist
                 # the positive metric and choose its maximum for best weights.
-                current = positive_si_snr_from_loss(stage_stats["-si-snr"])
+                current = positive_si_snr_from_loss(raw_stats["-si-snr"])
+                alpha_now = current_alpha(self.modules.masknet)
                 if improves_best_si_snr(current, previous):
                     os.makedirs(os.path.dirname(best_path), exist_ok=True)
                     temp_metric = best_path + ".tmp"
+                    best_payload = {
+                        "valid_si_snr": round(current, 6),
+                        "epoch": int(epoch),
+                        "global_step": int(getattr(self, "global_fit_step", 0)),
+                        "alpha": round(alpha_now, 8) if alpha_now is not None else None,
+                        "updated_at": utc_now_iso(),
+                    }
+                    self._best_metric_state = best_payload
                     with open(temp_metric, "w", encoding="utf-8") as stream:
-                        json.dump({"valid_si_snr": current, "epoch": int(epoch), "alpha": current_alpha(self.modules.masknet)}, stream)
+                        json.dump(best_payload, stream)
                         stream.flush()
                         os.fsync(stream.fileno())
                     self.save_full_state(best=True, epoch_complete=True)
                     os.replace(temp_metric, best_path)
                     self.request_github_backup(force=True)
+                train_raw = getattr(self, "train_raw_stats", {})
+                now_mono = time.monotonic()
+                elapsed = float(getattr(self, "_base_elapsed_s", 0.0)) + max(
+                    0.0, now_mono - float(getattr(self, "_session_start_mono", now_mono))
+                )
+                peak_vram = (
+                    round(torch.cuda.max_memory_allocated() / 1024**3, 3)
+                    if torch.cuda.is_available()
+                    else 0.0
+                )
+                gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
+                append_metrics_row(
+                    self._artifact_dirs(),
+                    {
+                        "epoch": int(epoch),
+                        "global_step": int(getattr(self, "global_fit_step", 0)),
+                        "lr": f"{float(current_lr):.10g}",
+                        "train_loss": f"{train_raw.get('loss', '')}",
+                        "train_si_snr": f"{-train_raw['-si-snr']:.6f}" if "-si-snr" in train_raw else "",
+                        "train_si_snri": f"{-train_raw['-si-snri']:.6f}" if "-si-snri" in train_raw else "",
+                        "valid_loss": f"{raw_stats['loss']:.6f}",
+                        "valid_si_snr": f"{positive_si_snr_from_loss(raw_stats['-si-snr']):.6f}",
+                        "valid_si_snri": f"{positive_si_snr_from_loss(raw_stats['-si-snri']):.6f}",
+                        "nan_ratio": f"{raw_stats['nan-ratio']:.6f}",
+                        "epoch_time_s": getattr(self, "train_epoch_time_s", ""),
+                        "elapsed_s": round(elapsed, 2),
+                        "peak_vram_gib": peak_vram,
+                        "gpu_name": gpu_name,
+                        "alpha": f"{alpha_now:.8f}" if alpha_now is not None else "",
+                        "timestamp": utc_now_iso(),
+                    },
+                )
+                self._update_manifest(status="running", last_epoch_metrics={
+                    "epoch": int(epoch),
+                    "lr": float(current_lr),
+                    "train_loss": round(float(train_raw.get("loss", 0.0)), 6),
+                    "valid_loss": round(raw_stats["loss"], 6),
+                    "valid_si_snr": round(positive_si_snr_from_loss(raw_stats["-si-snr"]), 6),
+                    "valid_si_snri": round(positive_si_snr_from_loss(raw_stats["-si-snri"]), 6),
+                })
             self.request_github_backup()
 
 
@@ -910,6 +1089,26 @@ class Separation(sb.Brain):
         logger.info("Mean SISNRi is {}".format(np.array(all_sisnrs_i).mean()))
         logger.info("Mean SDR is {}".format(np.array(all_sdrs).mean()))
         logger.info("Mean SDRi is {}".format(np.array(all_sdrs_i).mean()))
+        eval_copy = os.path.join(self.hparams.output_folder, "evaluation_results.csv")
+        raw_bytes = open(save_file, "rb").read()
+        with open(eval_copy, "wb") as dst:
+            dst.write(raw_bytes)
+        ckpt_dir = getattr(self.hparams, "colab_checkpoint_dir", None)
+        if ckpt_dir:
+            os.makedirs(ckpt_dir, exist_ok=True)
+            for fname in ("test_results.csv", "evaluation_results.csv"):
+                with open(os.path.join(ckpt_dir, fname), "wb") as dst:
+                    dst.write(raw_bytes)
+        self._update_manifest(
+            status="completed",
+            test_metrics={
+                "si_snr": round(float(np.array(all_sisnrs).mean()), 6),
+                "si_snri": round(float(np.array(all_sisnrs_i).mean()), 6),
+                "sdr": round(float(np.array(all_sdrs).mean()), 6),
+                "sdr_i": round(float(np.array(all_sdrs_i).mean()), 6),
+            },
+        )
+        self.request_github_backup(force=True)
 
     def save_audio(self, snt_id, mixture, targets, predictions):
         "saves the test audio (mixture, targets, and estimated sources) on disk"
@@ -1037,6 +1236,7 @@ if __name__ == "__main__":
     hparams_file, run_opts, overrides = sb.parse_arguments(sys.argv[1:])
     with open(hparams_file) as fin:
         hparams = load_hyperpyyaml(fin, overrides)
+    hparams["_hparams_file_path"] = os.path.abspath(hparams_file)
 
     if hparams.get('strict_fp32', False):
         if hparams.get('precision') != 'fp32' or hparams.get('grad_accumulation_factor') != 2:
@@ -1249,11 +1449,13 @@ if __name__ == "__main__":
         except KeyboardInterrupt:
             if not hparams.get("colab_checkpoint_dir"):
                 raise
+            separator._update_manifest(status="stopped")
             separator.request_github_backup(force=True)
             logger.warning("Training interrupted; resume from latest checkpoint")
             raise SystemExit(130)
         else:
             if hparams.get("colab_checkpoint_dir"):
+                separator._update_manifest(status="completed")
                 separator.save_full_state(final=True, epoch_complete=True)
                 separator.request_github_backup(force=True)
 

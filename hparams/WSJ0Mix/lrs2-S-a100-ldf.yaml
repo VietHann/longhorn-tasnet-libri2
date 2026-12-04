@@ -130,6 +130,9 @@ dataloader_opts:
     batch_size: !ref <batch_size>
     num_workers: 2
     drop_last: True
+    pin_memory: True
+    persistent_workers: True
+    prefetch_factor: 2
 
 fused_add_norm: False
 rms_norm: True
