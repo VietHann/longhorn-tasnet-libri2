@@ -9,3 +9,10 @@ ckpts/
 *.egg-info/
 .venv/
 .env
+
+.longhorn_cuda/
+build/
+*.so
+*.pt
+*.pth
+*.ckpt

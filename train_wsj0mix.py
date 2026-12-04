@@ -49,6 +49,12 @@ import wandb
 import logging
 from speechbrain.core import AMPConfig
 import warnings
+import json
+import time
+import signal
+import subprocess
+from utils.training_checkpoint import (atomic_torch_save, load_checkpoint, rng_state, restore_rng_state, resume_epoch_counter)
+from utils.validation_metrics import positive_si_snr_from_loss, improves_best_si_snr
 from utils.length_aware_loss import pit_loss_with_lengths
 from utils.reproducibility import seed_training, seed_dataloader_worker
 from utils.audio_crop import crop_aligned
@@ -81,6 +87,87 @@ def check_mean_max_grad(parameters):
 
 # Define training procedure
 class Separation(sb.Brain):
+
+    def request_github_backup(self, *, force=False):
+        if not if_main_process():
+            return
+        root = getattr(self.hparams, "colab_checkpoint_dir", None)
+        if not root:
+            return
+        now = time.monotonic()
+        interval = int(getattr(self.hparams, "github_backup_interval_seconds", 900))
+        if not force and now - getattr(self, "_last_github_backup_request", 0) < interval:
+            return
+        os.makedirs(root, exist_ok=True)
+        log_path = os.path.join(root, "github_backup_worker.log")
+        try:
+            with open(log_path, "a", encoding="utf-8") as log:
+                subprocess.Popen(
+                    [sys.executable, "scripts/github_backup_worker.py", root],
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                    start_new_session=True, close_fds=True,
+                )
+            self._last_github_backup_request = now
+        except OSError as exc:
+            logger.warning("Could not launch GitHub backup worker: %s", exc)
+
+    def save_full_state(self, *, best=False, final=False, epoch_complete=False):
+        """Persist a full training snapshot atomically on the main rank."""
+        if not if_main_process():
+            return
+        root = getattr(self.hparams, "colab_checkpoint_dir", None)
+        if not root:
+            return
+        model = {name: module.state_dict() for name, module in self.modules.items()}
+        scheduler = getattr(self.hparams, "lr_scheduler", None)
+        payload = {
+            "format_version": 1,
+            "run_id": "lrs2-s-ldf-16k-seed1306",
+            "model": model,
+            "optimizer": self.optimizer.state_dict(),
+            "scheduler": scheduler.state_dict() if hasattr(scheduler, "state_dict") else None,
+            "grad_scaler": self.scaler.state_dict() if (self.precision in ("fp16", "bf16")) else None,
+            "epoch": int(self.hparams.epoch_counter.current),
+            "epoch_complete": bool(epoch_complete),
+            "global_step": int(getattr(self, "global_fit_step", 0)),
+            "rng": rng_state(),
+            "resume_granularity": "epoch_boundary; mid_epoch_snapshot_replays_current_epoch",
+            "precision": self.precision,
+        }
+        atomic_torch_save(payload, os.path.join(root, "final_checkpoint.pt" if final else "latest_checkpoint.pt"))
+        if best:
+            atomic_torch_save(payload, os.path.join(root, "best_checkpoint.pt"))
+            atomic_torch_save(model, os.path.join(root, "best_model.pt"))
+        if final:
+            atomic_torch_save(model, os.path.join(root, "final_model.pt"))
+
+    def _restore_full_state(self):
+        root = getattr(self.hparams, "colab_checkpoint_dir", None)
+        if not root:
+            return
+        path = os.path.join(root, "latest_checkpoint.pt")
+        if not os.path.isfile(path):
+            return
+        state = load_checkpoint(path, map_location="cpu")
+        if state.get("run_id") != "lrs2-s-ldf-16k-seed1306" or state.get("precision") != self.precision:
+            raise ValueError("Checkpoint run ID or precision mismatch")
+        for name, module in self.modules.items():
+            module.load_state_dict(state["model"][name])
+        self.optimizer.load_state_dict(state["optimizer"])
+        scheduler = getattr(self.hparams, "lr_scheduler", None)
+        if state.get("scheduler") is not None and hasattr(scheduler, "load_state_dict"):
+            scheduler.load_state_dict(state["scheduler"])
+        if (self.precision in ("fp16", "bf16")) and state.get("grad_scaler") is not None:
+            self.scaler.load_state_dict(state["grad_scaler"])
+        self.global_fit_step = int(state.get("global_step", 0))
+        self.hparams.epoch_counter.current = resume_epoch_counter(
+            state.get("epoch", 0), bool(state.get("epoch_complete", False))
+        )
+        restore_rng_state(state["rng"])
+        # A mid-epoch snapshot resumes at an epoch boundary and may replay data.
+        logger.info("Restored full state at epoch=%s step=%s (%s)", state["epoch"],
+                    self.global_fit_step, state["resume_granularity"])
+
 
     def _train_loader_specifics(self, dataset, loader_kwargs):
         if (
@@ -354,6 +441,16 @@ class Separation(sb.Brain):
             self._accum_has_grad = False
             self._accum_invalid = False
 
+        interval = float(getattr(self.hparams, "checkpoint_interval_seconds", 300))
+        now = time.monotonic()
+        if getattr(self.hparams, "colab_checkpoint_dir", None) and should_step and if_main_process() and (now - getattr(self, "_last_full_checkpoint", 0) >= interval
+                                  or getattr(self, "_checkpoint_signal", False)):
+            self.save_full_state()
+            self._last_full_checkpoint = now
+            self.request_github_backup()
+            if getattr(self, "_checkpoint_signal", False):
+                self._checkpoint_signal = False
+                raise KeyboardInterrupt("Signal requested safe checkpoint stop")
         return loss.detach().cpu()
 
     def evaluate_batch(self, batch, stage):
@@ -435,6 +532,7 @@ class Separation(sb.Brain):
         if self.checkpointer is not None:
             self.checkpointer.recover_if_possible()
 
+        self._restore_full_state()
         self.global_fit_step = self._infer_optimizer_step()
         if self._using_step_scheduler:
             scheduler = self.hparams.lr_scheduler
@@ -583,6 +681,35 @@ class Separation(sb.Brain):
                 save_alpha_history(
                     self.modules.masknet, self.hparams.output_folder, epoch - 1
                 )
+
+            if getattr(self.hparams, "colab_checkpoint_dir", None) and if_main_process():
+                self.save_full_state(epoch_complete=True)
+                best_path = os.path.join(
+                    getattr(self.hparams, "colab_checkpoint_dir", self.hparams.save_folder),
+                    "best_metric.json",
+                )
+                previous = float("-inf")
+                if os.path.isfile(best_path):
+                    try:
+                        with open(best_path, encoding="utf-8") as stream:
+                            previous = float(json.load(stream)["valid_si_snr"])
+                    except (OSError, ValueError, KeyError, json.JSONDecodeError):
+                        pass
+                # The recipe statistic is the negative SI-SNR loss; persist
+                # the positive metric and choose its maximum for best weights.
+                current = positive_si_snr_from_loss(stage_stats["-si-snr"])
+                if improves_best_si_snr(current, previous):
+                    os.makedirs(os.path.dirname(best_path), exist_ok=True)
+                    temp_metric = best_path + ".tmp"
+                    with open(temp_metric, "w", encoding="utf-8") as stream:
+                        json.dump({"valid_si_snr": current, "epoch": int(epoch)}, stream)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    self.save_full_state(best=True, epoch_complete=True)
+                    os.replace(temp_metric, best_path)
+                    self.request_github_backup(force=True)
+            self.request_github_backup()
+
 
             # SpeechBrain loggers can broadcast after writing on the main rank.
             self.hparams.train_logger.log_stats(
@@ -1059,6 +1186,14 @@ if __name__ == "__main__":
         checkpointer=hparams["checkpointer"],
     )
 
+    if hparams.get("colab_checkpoint_dir"):
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            raise ValueError("Colab full-state checkpoints currently support one GPU only")
+        def request_checkpoint(signum, frame):
+            separator._checkpoint_signal = True
+        signal.signal(signal.SIGTERM, request_checkpoint)
+        signal.signal(signal.SIGINT, request_checkpoint)
+
     # re-initialize the parameters if we don't use a pretrained model
     if "pretrained_separator" not in hparams:
         for module in separator.modules.values():
@@ -1090,13 +1225,24 @@ if __name__ == "__main__":
                     )
             elif world_size > 1 and if_main_process():
                 logger.info("Validation has uneven shards; evaluating the complete dev set on each rank")
-        separator.fit(
-            separator.hparams.epoch_counter,
-            train_data,
-            valid_data,
-            train_loader_kwargs=hparams["dataloader_opts"],
-            valid_loader_kwargs=valid_loader_kwargs,
-        )
+        try:
+            separator.fit(
+                separator.hparams.epoch_counter,
+                train_data,
+                valid_data,
+                train_loader_kwargs=hparams["dataloader_opts"],
+                valid_loader_kwargs=valid_loader_kwargs,
+            )
+        except KeyboardInterrupt:
+            if not hparams.get("colab_checkpoint_dir"):
+                raise
+            separator.request_github_backup(force=True)
+            logger.warning("Training interrupted; resume from latest checkpoint")
+            raise SystemExit(130)
+        else:
+            if hparams.get("colab_checkpoint_dir"):
+                separator.save_full_state(final=True, epoch_complete=True)
+                separator.request_github_backup(force=True)
 
     # Eval (all ranks participate in separator.evaluate for DDP consistency)
     separator.evaluate(test_data, min_key="-si-snr")
