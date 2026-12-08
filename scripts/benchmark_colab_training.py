@@ -156,6 +156,7 @@ def main():
     loader_wait = 0.0
     compute_times = []
     wall_start = None
+    wall_end = None
     grad_norms = []
     losses = []
     torch.cuda.reset_peak_memory_stats()
@@ -204,11 +205,15 @@ def main():
             if index >= args.warmup:
                 compute_times.append(elapsed)
                 losses.append(float(loss.item()))
+        torch.cuda.synchronize()
+        wall_end = time.perf_counter()
     finally:
         stop_sampler.set()
         sampler.join(timeout=2)
 
-    wall_total = time.perf_counter() - wall_start
+    if wall_start is None or wall_end is None:
+        raise RuntimeError("Benchmark did not complete its timed steps")
+    wall_total = wall_end - wall_start
     avg_step = sum(compute_times) / len(compute_times)
     steps_per_s = len(compute_times) / wall_total
     opt_steps_per_s = steps_per_s / args.grad_accum
@@ -236,7 +241,8 @@ def main():
         "loader_wait_per_batch_s": round(loader_wait / len(compute_times), 4),
         "peak_vram_allocated_gib": round(torch.cuda.max_memory_allocated() / 1024**3, 3),
         "peak_vram_reserved_gib": round(torch.cuda.max_memory_reserved() / 1024**3, 3),
-        "sampled_gpu_util_mean_pct": round(sum(gpu_samples) / len(gpu_samples), 1) if gpu_samples else -1.0,
+        "sampled_gpu_util_mean_pct": round(sum(gpu_samples) / len(gpu_samples), 1) if gpu_samples else None,
+        "gpu_util_sample_count": len(gpu_samples),
         "sampled_system_cpu_mean_pct": round(sum(system_cpu_samples) / len(system_cpu_samples), 1) if system_cpu_samples else None,
         "sampled_system_ram_used_mean_gib": round(sum(system_mem_samples_gib) / len(system_mem_samples_gib), 2) if system_mem_samples_gib else None,
         "sampled_system_ram_used_peak_gib": round(max(system_mem_samples_gib), 2) if system_mem_samples_gib else None,
