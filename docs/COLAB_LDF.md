@@ -1,41 +1,82 @@
-# Longhorn-TasNet S LDF — Colab LRS2
+# Colab A100 — Longhorn-TasNet S + LDF / LRS2-2mix
 
-Base server-libri2mix-s-ldf @ 950f8035761d41da5f3f6ad30b98649adc87194a. Infrastructure adapted from VietHann/longhorn-tasnet-libri @ 692c05623aa41e93c1a227289fb30b0743920e6f. LDF model and alpha logging retained.
+Runbook cho branch mới `colab-a100-lrs2-s-ldf`. Không áp dụng hướng dẫn T4/SM75, FP16 thử nghiệm, run ID cũ hoặc backup vào source repo ở tài liệu trước.
 
-## Configuration
-LRS2 16 kHz, 2 speakers, 200 epochs, batch 1, full audio, no dynamic mixing. FP32, seed 1306, Adam LR 1e-4, warmup 13900, 16 blocks, scalar gate true as server. FP16 is experimental. Compare same WAVs before changing precision. Do not reuse LibriMix or baseline checkpoints.
+## Run và cấu hình
 
-## Setup (new session only if Colab permits)
-Laptop:
+- Repository/branch: `VietHann/longhorn-tasnet-libri2`, `colab-a100-lrs2-s-ldf`.
+- YAML: `hparams/WSJ0Mix/lrs2-S-a100-ldf.yaml`.
+- Run ID: `ldf-a100-fp32-seed1306-v1`.
+- Drive output: `/content/drive/MyDrive/Longhorn-LRS2/ldf/runs/ldf-a100-fp32-seed1306-v1`.
+- Shared dataset: `/content/LRS2-2mix_audio`, 16 kHz; dùng cùng manifest/fingerprint với baseline.
+- Strict FP32, TF32 tắt, seed 1306, 200 epoch, batch 1, grad accumulation 2, Adam `1e-4`, warmup 13.900 optimizer steps, không giới hạn audio, `dynamic_mixing=False`, activation checkpointing tắt.
+- Kiến trúc giữ nguyên: một `nn.Parameter` scalar gate dùng chung cho 16 Longhorn blocks; alpha khởi tạo 0.5. Fusion là `y = alpha * y_forward + (1 - alpha) * y_backward`.
+- Backup repo riêng: private `VietHann/longhorn-tasnet-lrs2-model`, prefix `ldf-a100-fp32-seed1306-v1-`.
+
+Không dùng checkpoint của baseline, LibriMix hoặc run/precision/config khác. Không tạo một gate cho mỗi block và không thay công thức LDF.
+
+## Tạo runtime và setup
+
 ```bash
 colab sessions
 colab usage
-colab new -s longhorn-ldf --gpu T4
-colab drivemount -s longhorn-ldf
-colab ssh -s longhorn-ldf
+colab new -s longhorn-a100 --gpu A100
+colab drivemount -s longhorn-a100
+colab ssh -s longhorn-a100
 ```
-Do not stop/restart existing longhorn session. Both consume CU. New runtime:
+
+Nếu A100 không được cấp thì dừng; không fallback GPU. GitHub private access cần `gh auth status`; nếu chưa đăng nhập, dùng `gh auth login --hostname github.com --git-protocol https --web` device flow. Không chép token vào source, log hoặc tài liệu.
+
+Setup chung (Python/Torch/CUDA toolkit/kernel một lần; kernel verification riêng cho từng repo):
+
 ```bash
-cd /content
-gh auth status || gh auth login --hostname github.com --git-protocol https --web
-gh auth setup-git
-git clone --single-branch -b colab-lrs2-s-ldf https://github.com/VietHann/longhorn-tasnet-libri2.git
-cd longhorn-tasnet-libri2
-bash setup_colab.sh
+cd /content/longhorn-tasnet-lrs2-model
+bash scripts/setup_all.sh
 ```
-Setup T4/SM75, torch 2.6.0+cu124 and CUDA toolkit 12.4 copied from baseline, not validated here on LDF GPU. Verify CUDA scan, run tests and smoke test. TAR in MyDrive or MyDrive/Datasets. Benchmark after extraction:
+
+Lệnh xác nhận Python, PyTorch/ABI, A100 compute capability 8.0, `nvcc` CUDA Toolkit 12.4, extension import và CUDA/reference forward/backward parity. CUDA driver được Colab quản lý; không cài hoặc thay driver. Không fallback âm thầm sang reference scan.
+
+## Dataset và kiểm tra
+
 ```bash
-.venv/bin/python scripts/benchmark_colab_training.py --steps 10 --precision fp32
-.venv/bin/python scripts/benchmark_colab_training.py --steps 10 --precision fp16
+bash scripts/prepare_dataset.sh
 ```
-First run after preflight:
+
+Archive nằm ở `/content/drive/MyDrive/LRS2-2mix_audio.tar` hoặc `MyDrive/Datasets/LRS2-2mix_audio.tar`; giải nén duy nhất vào SSD `/content/LRS2-2mix_audio`. Kiểm tra layout `wav16k/min/{tr,cv,tt}/{mix,s1,s2}`, WAV mono 16 kHz, alignment, lỗi đọc, split count và fingerprint. Không tạo bản copy dataset riêng cho LDF, không train trực tiếp từ Drive.
+
+Trước training cần chạy CUDA/reference scan parity, unit tests, model forward/backward + optimizer step, xác nhận alpha nhận gradient và được cập nhật, checkpoint save/load/resume roundtrip, alpha history, benchmark audio LRS2 và restore/backup smoke. Benchmark FP32 trên cùng audio với baseline; không dùng FP16/BF16 cho training chính thức.
+
+## Alpha history
+
+Alpha thực tế phải được ghi từ scalar gate đã học, không tạo giá trị giả:
+
+```text
+alpha_history.txt
+alpha_history.csv
+alpha_history.png
+```
+
+CSV gồm `epoch,global_step,alpha,one_minus_alpha`. Lưu khởi tạo, cuối epoch, checkpoint/best/final và tiếp tục append đúng một lần khi resume. Full checkpoint/model weights chứa scalar gate; resume phục hồi alpha. Biểu đồ hiển thị theo epoch và global step. Central backup phải giữ các artifact này và checksum.
+
+## Train, status, resume và backup
+
+Sau khi tất cả preflight đạt, so sánh runtime audio benchmark để chọn parallel hoặc sequential; không khởi động hai writer cùng run ID:
+
 ```bash
-NEW_RUN=1 bash scripts/train_colab_lrs2.sh
+bash scripts/benchmark_all.sh
+bash scripts/train_ldf.sh --mode resume
+bash scripts/status.sh
+bash scripts/backup_all.sh
+bash scripts/resume_all.sh --sequential
+bash scripts/stop_all.sh
 ```
-Resume:
-```bash
-bash scripts/train_colab_lrs2.sh
-```
-Drive checkpoint root: /content/drive/MyDrive/Longhorn-TasNet-LDF/results/LRS/LRS2-S-LDF-16k/1306/colab-checkpoints. Separate from baseline. Backup worker targets private repo longhorn-tasnet-libri2, prefix colab-ldf-backup-, retains 10 releases. Latest, best, final, log, config and alpha history. Runtime uploads directly; not Actions GPU training. Mid-epoch resume replays current epoch (no loader cursor). Restore prefers valid Drive state, otherwise newest published valid release; not a global-step comparison across stores. Only trusted private checkpoints may be loaded. Run ID and precision checked. Never run two writers for same run.
-## Verification status
-Port prepared via source review only; no LDF GPU benchmark, smoke or live release upload yet. Run CPU tests, CUDA parity, actual FP32/FP16 forward/backward, checkpoint restore and small backup before research training. Branch existence does not establish runtime success.
+
+Run ID LDF đã có release history. Resume chỉ được dùng full checkpoint có run ID, precision, config fingerprint, architecture, source commit, dataset fingerprint, checksum và global step hợp lệ. So sánh Drive/GitHub và chọn bản hợp lệ mới nhất; không tự bắt đầu epoch 1 nếu chế độ resume mà thiếu checkpoint. Latest/best/final tách biệt. Snapshot giữa epoch có thể replay mẫu do DataLoader cursor chưa được lưu.
+
+LDF checkpoint mỗi 5 phút và cuối epoch; GitHub backup chạy nền, retry và xác minh checksum, giữ ít nhất 10 snapshot cùng run và bảo vệ best/final. GitHub lỗi không làm dừng training; Drive giữ bản dự phòng. Actions chỉ đọc Release artifact đã upload, không truy cập Colab.
+
+Alpha và metric chỉ được đưa vào dashboard sau khi đọc từ checkpoint/log thực tế. Nếu heartbeat quá cũ, status không được hiển thị là đang chạy.
+
+## Bằng chứng runtime
+
+Ghi `nvidia-smi`, Python/Torch/CUDA versions, dataset audit, scan parity, test results, benchmark, peak VRAM, loss/gradient stability, checkpoint roundtrip và GitHub Actions sau khi thực hiện. Tài liệu này là runbook; không xem các bước dự kiến là kết quả đã kiểm thử.
