@@ -23,9 +23,12 @@ from modules.mamba_masknet import MaskNet
 
 class LRS2Samples(Dataset):
     def __init__(self, root, count, repeat_seconds=0.0):
-        self.paths = sorted(glob.glob(f"{root}/wav16k/min/tr/mix/*.wav"))[:count]
-        if not self.paths:
+        paths = sorted(glob.glob(f"{root}/wav16k/min/tr/mix/*.wav"))
+        if not paths:
             raise FileNotFoundError(f"No LRS2 train mixtures under {root}")
+        # Spread a small deterministic sample across the full training split.
+        indices = np.linspace(0, len(paths) - 1, min(count, len(paths)), dtype=np.int64)
+        self.paths = [paths[int(index)] for index in indices]
         self.repeat_samples = int(round(repeat_seconds * 16000)) if repeat_seconds > 0 else 0
 
     def __len__(self):
@@ -69,6 +72,10 @@ def main():
     if args.num_threads > 0:
         torch.set_num_threads(args.num_threads)
 
+    np.random.seed(1306)
+    torch.manual_seed(1306)
+    torch.cuda.manual_seed_all(1306)
+
     if args.precision == "fp32":
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
@@ -101,10 +108,27 @@ def main():
     scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
 
     gpu_samples = []
+    system_cpu_samples = []
+    system_mem_samples_gib = []
     stop_sampler = threading.Event()
+
+    def cpu_counters():
+        with open("/proc/stat", encoding="utf-8") as stream:
+            values = [int(value) for value in stream.readline().split()[1:]]
+        idle = values[3] + (values[4] if len(values) > 4 else 0)
+        return sum(values), idle
+
+    def memory_used_gib():
+        values = {}
+        with open("/proc/meminfo", encoding="utf-8") as stream:
+            for line in stream:
+                key, raw = line.split(":", 1)
+                values[key] = int(raw.strip().split()[0])
+        return (values["MemTotal"] - values["MemAvailable"]) / 1024**2
 
     def sample_gpu():
         import subprocess
+        previous_total, previous_idle = cpu_counters()
         while not stop_sampler.is_set():
             try:
                 value = subprocess.check_output(
@@ -113,6 +137,16 @@ def main():
                 ).strip().splitlines()[0]
                 gpu_samples.append(float(value))
             except Exception:
+                pass
+            try:
+                total, idle = cpu_counters()
+                delta_total = total - previous_total
+                delta_idle = idle - previous_idle
+                if delta_total > 0:
+                    system_cpu_samples.append(100.0 * (1.0 - delta_idle / delta_total))
+                previous_total, previous_idle = total, idle
+                system_mem_samples_gib.append(memory_used_gib())
+            except (OSError, KeyError, ValueError):
                 pass
             stop_sampler.wait(0.5)
 
@@ -203,6 +237,9 @@ def main():
         "peak_vram_allocated_gib": round(torch.cuda.max_memory_allocated() / 1024**3, 3),
         "peak_vram_reserved_gib": round(torch.cuda.max_memory_reserved() / 1024**3, 3),
         "sampled_gpu_util_mean_pct": round(sum(gpu_samples) / len(gpu_samples), 1) if gpu_samples else -1.0,
+        "sampled_system_cpu_mean_pct": round(sum(system_cpu_samples) / len(system_cpu_samples), 1) if system_cpu_samples else None,
+        "sampled_system_ram_used_mean_gib": round(sum(system_mem_samples_gib) / len(system_mem_samples_gib), 2) if system_mem_samples_gib else None,
+        "sampled_system_ram_used_peak_gib": round(max(system_mem_samples_gib), 2) if system_mem_samples_gib else None,
         "mean_loss": round(sum(losses) / len(losses), 4),
         "mean_grad_norm": round(sum(grad_norms) / len(grad_norms), 4) if grad_norms else None,
         "alpha": round(float(masknet.mamba_net.fusion_gate_f.detach().sigmoid().item()), 6),
