@@ -329,17 +329,48 @@ class Separation(sb.Brain):
                 )
                 sisnr_i = loss - sisnr_baseline
                 nan_mask = ~(torch.isfinite(loss) & torch.isfinite(sisnr_baseline))
-                nan_ratio = nan_mask.sum().item()
-                valid_count = (~nan_mask).sum().item()
-                self.loss_stat['nan-ratio'] += nan_ratio
-                if valid_count:
-                    sisnr_i = sisnr_i[~nan_mask].mean()
-                    sisnr = loss[~nan_mask].mean()
-                    self.loss_stat['-si-snr'] += valid_count * sisnr.item()
-                    self.loss_stat['-si-snri'] += valid_count * sisnr_i.item()
-                    self.count += valid_count
+                valid_mask = ~nan_mask
+                stat_gpu = getattr(self, "_loss_stat_gpu", None)
+                if stat_gpu is not None and stat_gpu.device == loss.device:
+                    stat_gpu[0] += nan_mask.sum()
+                    stat_gpu[1] += loss.masked_fill(nan_mask, 0.0).sum()
+                    stat_gpu[2] += sisnr_i.masked_fill(nan_mask, 0.0).sum()
+                    stat_gpu[3] += valid_mask.sum()
+                else:
+                    nan_ratio = nan_mask.sum().item()
+                    valid_count = valid_mask.sum().item()
+                    self.loss_stat['nan-ratio'] += nan_ratio
+                    if valid_count:
+                        sisnr_i_mean = sisnr_i[valid_mask].mean()
+                        sisnr_mean = loss[valid_mask].mean()
+                        self.loss_stat['-si-snr'] += valid_count * sisnr_mean.item()
+                        self.loss_stat['-si-snri'] += valid_count * sisnr_i_mean.item()
+                        self.count += valid_count
 
         return loss
+
+    def _finalize_batch_loss(self, loss):
+        """Apply threshold filtering and validate finiteness with a single host sync."""
+        raw_finite_t = torch.isfinite(loss).all()
+        if self.hparams.threshold_byloss:
+            th = self.hparams.threshold
+            loss = loss[loss > th]
+            if loss.nelement() > 0:
+                loss = loss.mean()
+        else:
+            loss = loss.mean()
+
+        if loss.numel() > 0:
+            valid_loss = bool(
+                (
+                    raw_finite_t
+                    & torch.isfinite(loss).all()
+                    & (loss < self.hparams.loss_upper_lim).all()
+                ).item()
+            )
+        else:
+            valid_loss = False
+        return loss, valid_loss
 
     def _dummy_backward_loss(self):
         """Zero, finite loss touching every trainable parameter for DDP hooks.
@@ -391,24 +422,7 @@ class Separation(sb.Brain):
                         )
 
                     loss = self.compute_objectives(predictions, targets, mix, lengths=mix_lens)
-                    # Threshold filtering can silently remove NaNs because
-                    # (NaN > threshold) is False. Check raw loss first.
-                    raw_loss_finite = bool(torch.isfinite(loss).all().item())
-
-                    if self.hparams.threshold_byloss:
-                        th = self.hparams.threshold
-                        loss = loss[loss > th]
-                        if loss.nelement() > 0:
-                            loss = loss.mean()
-                    else:
-                        loss = loss.mean()
-
-                valid_loss = (
-                    raw_loss_finite and
-                    loss.numel() > 0 and
-                    bool(torch.isfinite(loss).all().item()) and
-                    bool((loss < self.hparams.loss_upper_lim).all().item())
-                )
+                    loss, valid_loss = self._finalize_batch_loss(loss)
                 if dist.is_available() and dist.is_initialized():
                     valid_flag = torch.tensor(int(valid_loss), device=self.device)
                     dist.all_reduce(valid_flag, op=dist.ReduceOp.MIN)
@@ -442,22 +456,7 @@ class Separation(sb.Brain):
                 mix, targets, mix_lens = self.train_augment(mix, targets, mix_lens)
                 predictions = self.compute_forward(mix, sb.Stage.TRAIN)
                 loss = self.compute_objectives(predictions, targets, mix, lengths=mix_lens)
-                raw_loss_finite = bool(torch.isfinite(loss).all().item())
-
-                if self.hparams.threshold_byloss:
-                    th = self.hparams.threshold
-                    loss = loss[loss > th]
-                    if loss.nelement() > 0:
-                        loss = loss.mean()
-                else:
-                    loss = loss.mean()
-
-                valid_loss = (
-                    raw_loss_finite and
-                    loss.numel() > 0 and
-                    bool(torch.isfinite(loss).all().item()) and
-                    bool((loss < self.hparams.loss_upper_lim).all().item())
-                )
+                loss, valid_loss = self._finalize_batch_loss(loss)
                 if dist.is_available() and dist.is_initialized():
                     valid_flag = torch.tensor(int(valid_loss), device=self.device)
                     dist.all_reduce(valid_flag, op=dist.ReduceOp.MIN)
@@ -729,12 +728,21 @@ class Separation(sb.Brain):
             '-si-snri': 0.0,
         }
         self.count = 0
+        self._loss_stat_gpu = torch.zeros(4, dtype=torch.float64, device=self.device)
         if stage == sb.Stage.VALID and getattr(self, "_sharded_validation", False):
             self._validation_loss_sum = torch.zeros((), dtype=torch.float64, device=self.device)
             self._validation_loss_count = torch.zeros((), dtype=torch.int64, device=self.device)
 
     def on_stage_end(self, stage, stage_loss, epoch):
         """Gets called at the end of a epoch."""
+        stat_gpu = getattr(self, "_loss_stat_gpu", None)
+        if stat_gpu is not None:
+            s_vals = stat_gpu.tolist()
+            self.loss_stat["nan-ratio"] += s_vals[0]
+            self.loss_stat["-si-snr"] += s_vals[1]
+            self.loss_stat["-si-snri"] += s_vals[2]
+            self.count += int(s_vals[3])
+            self._loss_stat_gpu = None
         # All-reduce stats across DDP ranks so all ranks have identical stage_stats.
         # All ranks participate, including ranks with zero valid samples.
         if dist.is_available() and dist.is_initialized():
