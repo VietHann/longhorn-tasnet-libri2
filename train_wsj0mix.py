@@ -590,6 +590,12 @@ class Separation(sb.Brain):
                     self.checkpointer.recoverables[name] = getattr(self.hparams, name)
 
     def init_optimizers(self):
+        if (
+            getattr(self, "opt_class", None) is not None
+            and getattr(self.opt_class, "func", None) is torch.optim.Adam
+            and torch.device(self.device).type == "cuda"
+        ):
+            self.opt_class.keywords.setdefault("fused", True)
         super().init_optimizers()
         self._accum_has_grad = False
         self._accum_invalid = False

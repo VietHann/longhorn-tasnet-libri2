@@ -171,7 +171,6 @@ Decoder: !new:speechbrain.lobes.models.dual_path.Decoder
 optimizer: !name:torch.optim.Adam
     lr: !ref <lr>
     weight_decay: !ref <weight_decay>
-    fused: True
 
 
 loss: !name:speechbrain.nnet.losses.get_si_snr_with_pitwrapper
